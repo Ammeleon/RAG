@@ -66,7 +66,7 @@ _EXPECTED_TOOLS = (
     # always; with the feature off on the api side the calls degrade with the
     # API error, so they belong to the canonical set unconditionally.
     "save_lesson", "search_lessons", "update_lesson",
-    "invalidate_lesson", "confirm_lesson",
+    "invalidate_lesson", "confirm_lesson", "report_lesson_feedback",
 )
 
 # Contract fields every /search hit must carry at the top level: the shape

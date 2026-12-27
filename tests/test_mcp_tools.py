@@ -135,7 +135,7 @@ ALL_TOOL_NAMES = {
     "get_index_status", "get_source_status", "get_document", "get_related",
     # agent memory / lessons learned (ADR-0004)
     "save_lesson", "search_lessons", "update_lesson", "invalidate_lesson",
-    "confirm_lesson",
+    "confirm_lesson", "report_lesson_feedback",
 }
 
 TOOL_TITLES = {
@@ -158,12 +158,15 @@ TOOL_TITLES = {
     "update_lesson": "Update a lesson revision",
     "confirm_lesson": "Confirm a lesson",
     "invalidate_lesson": "Invalidate a lesson",
+    "report_lesson_feedback": "Report lesson feedback",
 }
 
 # The lesson tools write the memory store (ADR-0004): readOnlyHint False for
 # the mutations and the idempotency hints per the contract -- save/update are
 # not idempotent (a repeated update creates a new revision), confirm/
-# invalidate are (a repeated call leaves the same state). Every tool carries
+# invalidate are (a repeated call leaves the same state),
+# report_lesson_feedback is not either (every call appends one audit fact,
+# even though the lesson record itself never changes). Every tool carries
 # all four hints as explicit booleans.
 LESSON_TOOL_HINTS = {
     "search_lessons": {"readOnlyHint": True, "destructiveHint": False,
@@ -176,6 +179,9 @@ LESSON_TOOL_HINTS = {
                        "idempotentHint": True, "openWorldHint": False},
     "invalidate_lesson": {"readOnlyHint": False, "destructiveHint": False,
                           "idempotentHint": True, "openWorldHint": False},
+    "report_lesson_feedback": {"readOnlyHint": False, "destructiveHint": False,
+                               "idempotentHint": False,
+                               "openWorldHint": False},
 }
 
 # The five search tools added by the universal-interface increment.

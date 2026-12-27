@@ -16,5 +16,5 @@ TOOL_NAMES = (
     # surface. Registered always -- with the feature off on the api side the
     # paths do not exist and every call degrades with the API error.
     "save_lesson", "search_lessons", "update_lesson",
-    "invalidate_lesson", "confirm_lesson",
+    "invalidate_lesson", "confirm_lesson", "report_lesson_feedback",
 )

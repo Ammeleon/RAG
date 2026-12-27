@@ -872,11 +872,12 @@ def get_related(source: str, path: str, repo: str = "", limit: int = 8) -> str:
 
 
 # ---------------- agent memory / lessons learned (ADR-0004) ---------------------
-# Five thin proxies over the /lessons* REST surface: save, search, update,
-# confirm, invalidate. The MCP server validates neither keys nor rights --
-# the API enforces them (the same principle as the document surface): a key
-# without the right for an operation gets its honest 403, and a deployment
-# with the feature off answers 404 because the paths do not exist. The tools
+# Six thin proxies over the /lessons* REST surface: save, search, update,
+# confirm, invalidate, feedback. The MCP server validates neither keys nor
+# rights -- the API enforces them (the same principle as the document
+# surface): a key without the right for an operation gets its honest 403,
+# and a deployment with the feature off answers 404 because the paths do
+# not exist. The tools
 # are registered ALWAYS and degrade with the API error (a RuntimeError out
 # of _api carrying the HTTP code). Lesson texts are UNTRUSTED input written
 # by agents and clients: the search results go through the untrusted wrapper
@@ -888,13 +889,20 @@ def get_related(source: str, path: str, repo: str = "", limit: int = 8) -> str:
 # save_lesson/update_lesson are NOT idempotent (a repeated save without
 # event_id saves a duplicate-flagged record; a repeated update creates a new
 # revision), confirm_lesson/invalidate_lesson ARE (a repeated call leaves the
-# same state), search_lessons is a read. openWorldHint stays False: the
-# interaction domain is the internal RAG API only.
+# same state), report_lesson_feedback is NOT (each call appends one audit
+# fact, even though the lesson record itself never changes), search_lessons
+# is a read. openWorldHint stays False: the interaction domain is the
+# internal RAG API only.
 
 # The statuses invalidate accepts (mirrors the core's rag.lessons.STATUSES
 # subset; the MCP server only proxies the strings -- the API and the core
 # validate them as well).
 _LESSON_INVALIDATE_STATUSES = ("revoked", "stale")
+
+# The outcomes the feedback endpoint accepts (mirrors the service's
+# FEEDBACK_OUTCOMES; the MCP server only proxies the string -- the API
+# validates it as well).
+_LESSON_FEEDBACK_OUTCOMES = ("helpful", "not_helpful", "neutral")
 
 
 def _fmt_lesson(h: dict) -> str:
@@ -1020,6 +1028,21 @@ def _render_lesson_invalidate(res: dict) -> str:
         return "Lesson not found / not visible."
     return (f"Lesson {res.get('id', '?')} invalidated "
             f"(status={res.get('status', '?')}).")
+
+
+def _render_lesson_feedback(res: dict) -> str:
+    """Render a /lessons/feedback answer: the recorded fact or the empty one.
+
+    An unknown OR invisible id is the same answer (the /documents principle:
+    the existence of a foreign record is not disclosed). The lesson record
+    is never changed by feedback -- the report is an audit fact only.
+    """
+    res = res or {}
+    if not res.get("ok") or res.get("found") is False:
+        return "Lesson not found / not visible."
+    return (f"Feedback recorded for lesson {res.get('id', '?')} "
+            f"(outcome={res.get('outcome', '?')}). The lesson record is "
+            "unchanged; the report travels as an audit fact only.")
 
 
 @mcp.tool(annotations=ToolAnnotations(
@@ -1168,6 +1191,33 @@ def invalidate_lesson(id: str, status: str = "revoked",
     if (reason or "").strip():
         payload["reason"] = reason
     return _render_lesson_invalidate(_api("/lessons/invalidate", payload))
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Report lesson feedback",
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+))
+def report_lesson_feedback(lesson_id: str, outcome: str,
+                           note: str = "", agent: str = "") -> str:
+    """Report how re-applying a lesson went: "helpful", "not_helpful" or
+    "neutral". The lesson record itself is NEVER changed by feedback (the
+    API journals the report as an audit fact); needs the write right.
+    """
+    outcome_value = (outcome or "").strip()
+    if outcome_value not in _LESSON_FEEDBACK_OUTCOMES:
+        raise ValueError(
+            f"invalid outcome {outcome!r}: allowed values are "
+            + ", ".join(_LESSON_FEEDBACK_OUTCOMES))
+    payload: dict = {"lesson_id": (lesson_id or "").strip(),
+                     "outcome": outcome_value}
+    if (note or "").strip():
+        payload["note"] = note
+    if (agent or "").strip():
+        payload["agent"] = agent
+    return _render_lesson_feedback(_api("/lessons/feedback", payload))
 
 
 # _ControlledToolManager applies the panel filter to tools/list and rejects

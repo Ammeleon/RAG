@@ -1,6 +1,6 @@
 """Agent-memory MCP tools and SDK methods (ADR-0004).
 
-Covers: the five lesson tools over the MCP protocol (registration in
+Covers: the six lesson tools over the MCP protocol (registration in
 TOOL_NAMES, tools/list and the effective set, ToolAnnotations per the
 contract, input schemas), the request payload construction against the
 /lessons* REST contract (optional fields ride only when set, comma-
@@ -37,9 +37,10 @@ def _load_rag_client():
 
 rag_client = _load_rag_client()
 
-# The five lesson tool names (the contract of ADR-0004).
+# The six lesson tool names (the contract of ADR-0004).
 LESSON_TOOLS = {"save_lesson", "search_lessons", "update_lesson",
-                "invalidate_lesson", "confirm_lesson"}
+                "invalidate_lesson", "confirm_lesson",
+                "report_lesson_feedback"}
 
 # name -> (title, readOnlyHint, destructiveHint, idempotentHint,
 #          openWorldHint): the annotation contract, explicit booleans.
@@ -49,6 +50,10 @@ LESSON_ANNOTATIONS = {
     "update_lesson": ("Update a lesson revision", False, False, False, False),
     "confirm_lesson": ("Confirm a lesson", False, False, True, False),
     "invalidate_lesson": ("Invalidate a lesson", False, False, True, False),
+    # feedback appends one audit fact per call (the lesson record itself is
+    # never changed), so it is NOT idempotent in the strict sense
+    "report_lesson_feedback": ("Report lesson feedback", False, False,
+                               False, False),
 }
 
 # A /lessons/search response shaped like the real API payload (two hits:
@@ -88,7 +93,7 @@ _LESSON_SEARCH = {
     "dense_hits": 5, "lexical_hits": 3, "merged": 6,
 }
 
-# The five REST answers the protocol test stubs, keyed by path.
+# The six REST answers the protocol test stubs, keyed by path.
 _LESSON_RESPONSES = {
     "/lessons": {"ok": True, "id": "les-9", "status": "draft",
                  "revision": 1, "created": True, "duplicate": False,
@@ -97,6 +102,8 @@ _LESSON_RESPONSES = {
     "/lessons/update": {"ok": True, "id": "les-1", "revision": 3},
     "/lessons/confirm": {"ok": True, "id": "les-1", "status": "confirmed"},
     "/lessons/invalidate": {"ok": True, "id": "les-1", "status": "stale"},
+    "/lessons/feedback": {"ok": True, "id": "les-1", "recorded": True,
+                          "status": "confirmed", "outcome": "helpful"},
 }
 
 
@@ -167,7 +174,7 @@ def no_control_file(monkeypatch, tmp_path):
 # ---------------- a) registration and the canonical list -------------------------
 
 def test_lesson_tools_registered_and_in_toolnames(no_control_file):
-    # the effective set (env baseline + control file) carries the five tools
+    # the effective set (env baseline + control file) carries the six tools
     effective = server._effective_tools()
     assert LESSON_TOOLS <= effective
     # tools/list over the protocol exposes them exactly once each
@@ -223,6 +230,10 @@ def test_lesson_tool_input_schemas():
     schema = tools["invalidate_lesson"].inputSchema
     assert set(schema["properties"]) == {"id", "status", "reason"}
     assert set(schema.get("required") or []) == {"id"}
+    schema = tools["report_lesson_feedback"].inputSchema
+    assert set(schema["properties"]) == {"lesson_id", "outcome", "note",
+                                         "agent"}
+    assert set(schema.get("required") or []) == {"lesson_id", "outcome"}
 
 
 # ---------------- d) payload construction -----------------------------------------
@@ -359,6 +370,32 @@ def test_invalidate_lesson_rejects_unknown_status(status, monkeypatch):
     assert calls == []  # the validation happens before any API call
 
 
+def test_report_lesson_feedback_payload(monkeypatch):
+    calls = _capture_payload(monkeypatch, _LESSON_RESPONSES["/lessons/feedback"])
+    server.report_lesson_feedback(lesson_id=" les-1 ", outcome=" helpful ",
+                                  note="reapplied on a similar sync failure",
+                                  agent="agent-7")
+    assert calls[0] == ("/lessons/feedback",
+                        {"lesson_id": "les-1", "outcome": "helpful",
+                         "note": "reapplied on a similar sync failure",
+                         "agent": "agent-7"})
+    # blank note/agent stay absent: the payload stays minimal
+    server.report_lesson_feedback(lesson_id="les-1", outcome="neutral",
+                                  note="  ", agent="")
+    assert calls[1] == ("/lessons/feedback",
+                        {"lesson_id": "les-1", "outcome": "neutral"})
+
+
+@pytest.mark.parametrize("outcome", ["", "HELPFUL", "great", "ok"])
+def test_report_lesson_feedback_rejects_unknown_outcome(outcome, monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    with pytest.raises(ValueError) as excinfo:
+        server.report_lesson_feedback(lesson_id="les-1", outcome=outcome)
+    message = str(excinfo.value)
+    assert "helpful" in message and "not_helpful" in message
+    assert calls == []  # the validation happens before any API call
+
+
 # ---------------- e) rendering -----------------------------------------------------
 
 def test_search_lessons_renders_hits(monkeypatch):
@@ -472,6 +509,13 @@ def test_render_update_confirm_invalidate(monkeypatch):
         "ok": True, "id": "les-1", "status": "revoked"})
     assert server.invalidate_lesson(id="les-1") == (
         "Lesson les-1 invalidated (status=revoked).")
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "ok": True, "id": "les-1", "recorded": True,
+        "status": "confirmed", "outcome": "helpful"})
+    assert server.report_lesson_feedback(lesson_id="les-1",
+                                         outcome="helpful") == (
+        "Feedback recorded for lesson les-1 (outcome=helpful). The lesson "
+        "record is unchanged; the report travels as an audit fact only.")
 
 
 def test_render_not_found_is_the_same_for_all_operations(monkeypatch):
@@ -483,6 +527,8 @@ def test_render_not_found_is_the_same_for_all_operations(monkeypatch):
     assert server.update_lesson(id="nope", title="X") == expected
     assert server.confirm_lesson(id="nope") == expected
     assert server.invalidate_lesson(id="nope") == expected
+    assert server.report_lesson_feedback(lesson_id="nope",
+                                         outcome="helpful") == expected
 
 
 # ---------------- f) calls over the MCP protocol -----------------------------------
@@ -507,10 +553,14 @@ def test_lesson_tools_work_over_protocol(monkeypatch):
                                               "status": "stale"})
     assert result.isError is False
     assert "status=stale" in _result_text(result)
+    result = _call_tool("report_lesson_feedback",
+                        {"lesson_id": "les-1", "outcome": "helpful"})
+    assert result.isError is False
+    assert "Feedback recorded" in _result_text(result)
     # every call went to its REST path with a body
     assert [path for path, _payload in calls] == [
         "/lessons", "/lessons/search", "/lessons/update",
-        "/lessons/confirm", "/lessons/invalidate"]
+        "/lessons/confirm", "/lessons/invalidate", "/lessons/feedback"]
 
 
 def test_lesson_tool_bad_status_is_an_error_over_protocol():
@@ -519,6 +569,14 @@ def test_lesson_tool_bad_status_is_an_error_over_protocol():
     assert result.isError is True
     text = _result_text(result)
     assert "revoked" in text and "stale" in text
+
+
+def test_lesson_tool_bad_outcome_is_an_error_over_protocol():
+    result = _call_tool("report_lesson_feedback", {"lesson_id": "les-1",
+                                                   "outcome": "bogus"})
+    assert result.isError is True
+    text = _result_text(result)
+    assert "helpful" in text and "not_helpful" in text
 
 
 def test_lesson_tool_api_error_degrades_honestly(monkeypatch):
