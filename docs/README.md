@@ -10,6 +10,7 @@
 |---|---|
 | [Быстрый старт](QUICKSTART.md) | Запуск сервиса и первый поисковый запрос |
 | [Установка](INSTALLATION.md) | Linux, Windows, Docker, пакеты и Kubernetes |
+| [Релизы RAG](https://github.com/Ascaronus/RAG/releases) | Что изменилось в каждой версии и где скачать архив или пакет для Debian |
 | [Конфигурация](CONFIGURATION.md) | Переменные окружения и примеры настройки |
 | [Системные ресурсы](RESOURCES.md) | Требования, CPU, RAM, лимиты и оптимизация |
 
