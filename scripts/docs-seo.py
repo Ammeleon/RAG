@@ -10,7 +10,24 @@ origin = "https://ragengine.dev/"
 metadata = json.loads(Path(__file__).with_suffix(".json").read_text())
 namespace = "http://www.sitemaps.org/schemas/sitemap/0.9"
 ET.register_namespace("", namespace)
+xhtml = "http://www.w3.org/1999/xhtml"
+ET.register_namespace("xhtml", xhtml)
 sitemap = ET.parse(root / "sitemap.xml")
+# Only the product pages have language variants. Check links before appending docs.
+landing_pages = sitemap.getroot().findall(f"{{{namespace}}}url")
+landing_urls = {page.findtext(f"{{{namespace}}}loc") for page in landing_pages}
+assert len(landing_urls) == len(landing_pages) == 15 and origin in landing_urls
+for page in landing_pages:
+    links = page.findall(f"{{{xhtml}}}link")
+    assert all(link.get("rel") == "alternate" for link in links)
+    variants = {link.attrib["hreflang"]: link.attrib["href"] for link in links}
+    assert len(variants) == len(links) == len(landing_urls) + 1
+    assert variants.pop("x-default") == origin
+    assert set(variants.values()) == landing_urls
+    assert all(href == (origin if lang == "en" else origin + lang + "/")
+               for lang, href in variants.items())
+assert f"Sitemap: {origin}sitemap.xml" in (root / "robots.txt").read_text().splitlines()
+
 for route, (title, description) in metadata.items():
     path = root / route
     head, body = path.read_text().split("</head>", 1)
@@ -35,7 +52,7 @@ for route, (title, description) in metadata.items():
     ET.SubElement(entry, f"{{{namespace}}}loc").text = canonical
 
 urls = [node.text for node in sitemap.iter(f"{{{namespace}}}loc")]
-assert len(set(urls)) == len(urls) == 15 + len(metadata)
+assert len(set(urls)) == len(urls) == len(landing_urls) + len(metadata)
 for url in urls:
     assert url.startswith(origin)
     assert (root / url[len(origin):] / "index.html" if url.endswith("/") else root / url[len(origin):]).is_file(), url
