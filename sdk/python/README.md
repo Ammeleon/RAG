@@ -1,14 +1,18 @@
 # RAG Python SDK
 
 Минимальный клиент HTTP API RAG — только стандартная библиотека Python
-(никаких зависимостей). Два модуля: `rag_client.py` (клиент API) и
-`rag_lessons_collector.py` (автоматический сбор опыта, см. ниже).
+(никаких зависимостей). Модули: `rag_client.py` (клиент API),
+`rag_lessons_collector.py` (автоматический сбор опыта),
+`rag_mcp_client.py` (MCP streamable-HTTP клиент инструментов памяти) и
+`rag_lessons_bridge.py` (CLI-агностичный мост: события задачи → черновик
+урока).
 
 ## Установка
 
 ```bash
 pip install ./sdk/python
-# или просто скопируйте rag_client.py и rag_lessons_collector.py в свой проект
+# или просто скопируйте нужные модули в свой проект (rag_client.py,
+# rag_lessons_collector.py, rag_mcp_client.py, rag_lessons_bridge.py)
 ```
 
 ## Использование
@@ -267,3 +271,51 @@ passed/outcome/links/tags (сам kind полезными данными не с
 (`list[dict]`), без обвязочных полей `tokens`, `budget` и остальных.
 `metrics_prometheus()` возвращает сырой текст в формате Prometheus (те же
 числа, что и `metrics()`), поэтому `json.loads()` к нему применять не нужно.
+
+## Мост и MCP-клиент (доставка из CLI-агентов)
+
+`rag_lessons_bridge.py` — CLI-агностичный мост: единая точка входа для хуков
+и плагинов любых CLI-агентов (OpenCode, Claude Code, Codex, Gemini CLI, …).
+Тонкие адаптеры только подают события; вся логика сбора остаётся в SDK.
+Мост принимает события схемы v1 (см. таблицу выше) из `--event` /
+`--event-file` / stdin — один объект, массив или `{"events": [...]}`;
+`--task-id` подставляется в события без `task_id`. События проходят через
+`LessonCollector` (очередь, скрабка, детерминированная сборка черновика) и
+доставляются через MCP-инструмент `save_lesson` (транспорт по умолчанию) или
+REST (`--transport rest`).
+
+```bash
+echo '[{"event_id": "t42-end", "kind": "task_end", "task_id": "t42",
+        "title": "Fix the lock timeout", "outcome": "success"}]' |
+  python sdk/python/rag_lessons_bridge.py --enabled --json
+```
+
+Гарантии моста:
+
+- **Opt-in**: без `--enabled` / `RAG_LESSONS_COLLECTOR_ENABLED` клиент не
+  строится, сетевых вызовов нет, stdout пуст (если не задан `--json`).
+- **Всегда exit 0**: сбой сбора не может изменить результат задачи агента.
+- **Персистентная очередь** по умолчанию `~/.rag/lessons-queue.json`
+  (`RAG_LESSONS_QUEUE`; `--no-queue` — только память): короткоживущие хук-
+  процессы не теряют недоставленные события.
+- Статус — одна строка JSON (`--json`): только счётчики, безопасные строки
+  причин коллектора и id сохранённых черновиков; значения полей событий и
+  ключ API не печатаются.
+- `--force` обходит окно backoff (финальный вызов хука SessionEnd).
+
+Переменные окружения: `RAG_LESSONS_COLLECTOR_ENABLED`, `RAG_LESSONS_QUEUE`,
+`RAG_MCP_URL` (MCP-эндпоинт, по умолчанию `http://127.0.0.1:8081/mcp`),
+`RAG_API_URL` (REST-база, по умолчанию `http://127.0.0.1:8080`),
+`RAG_API_KEY` (ключ для любого транспорта; не печатается).
+
+`rag_mcp_client.py` — MCP streamable-HTTP клиент (`McpRagClient`) только
+средствами стандартной библиотеки: сессия создаётся лениво и пересоздаётся
+один раз при отказе сервера 400/404 (перезапуск сервера). Методы:
+`save_lesson`, `search_lessons`, `report_lesson_feedback`, а также
+`call_tool(name, arguments)` для прочих инструментов (в том числе
+`confirm_lesson` / `invalidate_lesson` — их подтверждение и отзыв остаются
+явными операциями клиента). Мост использует этот клиент при `--transport
+mcp`; клиент можно применять и самостоятельно.
+
+Готовые адаптеры (хуки и плагин OpenCode, конфиг-сниппеты, матрица
+совместимости CLI) — в [`examples/agent-lessons/`](../../examples/agent-lessons/README.md).
