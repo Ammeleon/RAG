@@ -79,7 +79,7 @@ RAG/
 │   │   └── extractors/      # извлечение текста: pdf, office, odf, rtf, epub, изображения (внешний OCR)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
-│   │   ├── server.py        # FastMCP: 18 tools (13 read-only + 5 agent memory), 2 resources, 2 prompts (RAG_MCP_TOOLS)
+│   │   ├── server.py        # FastMCP: 19 tools (13 read-only + 6 agent memory), 2 resources, 2 prompts (RAG_MCP_TOOLS)
 │   │   └── __main__.py      # transport: streamable-http (default) или stdio
 │   ├── web/                 # backend веб-панели (uvicorn rag.web.main:app, :8082 наружу)
 │   │   ├── main.py          # FastAPI: auth, events, overview, connection, resources, control
@@ -101,13 +101,14 @@ RAG/
 ├── eval/                    # оценка качества retrieval: gs_eval.py, cmp_live.py, gs_diag.py
 │                            #   (golden set приватный, в git не коммитится; см. eval/README.md)
 ├── sdk/
-│   ├── python/              # SDK без зависимостей (rag_client.py, stdlib only)
+│   ├── python/              # SDK без зависимостей (rag_client.py + rag_lessons_collector.py, stdlib only)
 │   └── typescript/          # SDK на fetch (rag-client.ts, Node 18+)
 ├── examples/                # примеры: plugins (src-layout-пакеты с entry points
 │                            #   группы rag.plugins: echo-source, wiki-processor;
 │                            #   гайд — docs/PLUGIN-SDK.md), rest-api (демо универсального
 │                            #   REST-коннектора), retrieval-providers (txtai как внешний
-│                            #   провайдер поиска)
+│                            #   провайдер поиска), lesson-collector (автосбор опыта
+│                            #   из событий задачи внешним агентом)
 ├── scripts/                 # install.sh, install.ps1, backup.sh, restore.sh, package.sh (tar/deb)
 ├── docker/                  # Dockerfile'ы сервисов + закреплённые requirements
 │                            #   (indexer.Dockerfile, api.Dockerfile, mcp.Dockerfile, web.Dockerfile,

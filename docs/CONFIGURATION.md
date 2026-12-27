@@ -142,6 +142,9 @@ api-сервис монтирует том repos read-only, файл попад�
 | `RAG_LESSONS_FILE` | `/lessons/lessons.json` | Путь JSON-хранилища уроков на томе `rag-lessons` (единственный писатель — api-сервис, single-writer модель). Битый или нечитаемый файл при включённой функции роняет старт api (fail-fast, паттерн `RAG_ACL_FILE`); атомарная запись (tmp + `os.replace`) и бэкап `.bak`. |
 | `RAG_LESSONS_COLLECTION` | `lessons` | Имя dense-коллекции векторного хранилища (`RAG_VECTOR_BACKEND`), где ускоряется семантический канал поиска уроков. JSON-файл — источник истины, коллекция — ускоритель: распад индекса деградирует в lexical-only поиск, но не в потерю записи. |
 | `RAG_LESSONS_SIM_THRESHOLD` | `0.5` | Порог Jaccard-пересечения терминов для эвристики `possible_duplicates` при сохранении урока (без LLM; обе записи сохраняются, новая помечается флагом). |
+| `RAG_LESSONS_CONTRADICTION_PROBLEM_SIM` | `0.6` | Порог Jaccard-пересечения для связи-противоречия: у черновика и подтверждённого урока той же области та же проблема (пересечение терминов ≥ порога), но решения расходятся. |
+| `RAG_LESSONS_CONTRADICTION_SOL_SIM` | `0.3` | Порог расхождения решений: если Jaccard решений ≥ порога — это одна семья фиксов, а не противоречие (связь не создаётся). Пустое решение любой стороны — сравнение пропускается. |
+| `RAG_LESSONS_CONTRADICTION_LIMIT` | `5` | Максимум связей-противоречий на запись (кап очереди проверки на одну запись). |
 
 Практика: том `rag-lessons` в [docker-compose.yml](../docker-compose.yml)
 монтирует api-сервис на запись (`/lessons`); остальные сервисы файл не видят.
@@ -150,6 +153,10 @@ api-сервис монтирует том repos read-only, файл попад�
 [BACKUP-RESTORE.md](BACKUP-RESTORE.md)). Контракт эндпоинтов —
 [API.md](API.md) (раздел «Память агентов»), MCP-инструменты —
 [MCP.md](MCP.md), права ключей (`rights`) — раздел «Скоупы доступа» выше.
+Автоматический сбор опыта — отдельный опциональный модуль на стороне
+клиента/SDK (коллектор событий, по умолчанию выключен независимо от серверной
+функции): пример и переменные `RAG_LESSONS_COLLECTOR_ENABLED` /
+`RAG_LESSONS_QUEUE` — в `sdk/python/README.md`.
 
 ## Квоты и лимиты
 
@@ -175,7 +182,7 @@ api-сервис монтирует том repos read-only, файл попад�
   секунды до смены UTC-дня; потребление учитывается по полю `tokens` успешных
   ответов `/search` (включая ответы из кэша).
 - **Область анфорса:** `/search` и `/status` (эндпоинты за ключом); при
-  включённой памяти агентов (`RAG_LESSONS_ENABLED`) — также пять путей
+  включённой памяти агентов (`RAG_LESSONS_ENABLED`) — также все семь путей
   `/lessons*`, а потребление дневной токен-квоты учитывает ответы
   `/lessons/search` наравне с `/search`. `/health`
   не ограничен (нет ключа), `/metrics` намеренно без лимита — мониторинговые
@@ -1019,7 +1026,7 @@ sidecar-сервиса (читаются внутри контейнера `ocr`
 | `RAG_API_TIMEOUT` | `60` (дефолт кода; `.env.example` задаёт `20`) | Таймаут запросов MCP к API, секунды. |
 | `RAG_MCP_REQUIRE_KEY` | пусто (выкл.) | Идентичность MCP-клиентов: MCP-сервер передаёт в API собственный ключ клиента (`Authorization: Bearer <key>` или `X-API-Key` в streamable HTTP; `RAG_MCP_API_KEY` в stdio). Пусто — запрос без ключа клиента обслуживается сервисным ключом (первым env-ключом) и журналируется с каналом `mcp-anon`. `on` — такие запросы отклоняются с HTTP 401, а stdio без `RAG_MCP_API_KEY` не стартует (fail-fast). |
 | `RAG_MCP_API_KEY` | пусто | Ключ клиента для stdio-транспорта: читается из окружения клиента (stdio-процесс принадлежит клиенту, ключ не покидает его машину). Если задана и в окружении streamable-http-сервиса — ключ клиента для сессий, чей клиент ключ не прислал. Секрет. |
-| `RAG_MCP_TOOLS` | пусто (`all`) | Выбор набора инструментов MCP; читается один раз при старте (изменение требует перезапуска). Пусто или `all` — регистрируются все инструменты (по умолчанию); список имён через запятую — только перечисленные (`search_code`, `list_repos`, `search`, `search_issues`, `search_test_cases`, `search_documents`, `search_logs`, `list_sources`, `list_knowledge_bases`, `get_index_status`, `get_source_status`, `get_document`, `get_related`, `save_lesson`, `search_lessons`, `update_lesson`, `confirm_lesson`, `invalidate_lesson`; элементы обрезаются от пробелов, пустые отбрасываются, дубликаты сворачиваются). Неизвестное имя — ошибка конфигурации: сервер отказывается стартовать и печатает допустимые имена (fail-fast). Ресурсы (`rag://status`, `rag://sources`) и промпты (`investigate_issue`, `explore_repo`) этой переменной не фильтруются и регистрируются всегда. |
+| `RAG_MCP_TOOLS` | пусто (`all`) | Выбор набора инструментов MCP; читается один раз при старте (изменение требует перезапуска). Пусто или `all` — регистрируются все инструменты (по умолчанию); список имён через запятую — только перечисленные (`search_code`, `list_repos`, `search`, `search_issues`, `search_test_cases`, `search_documents`, `search_logs`, `list_sources`, `list_knowledge_bases`, `get_index_status`, `get_source_status`, `get_document`, `get_related`, `save_lesson`, `search_lessons`, `update_lesson`, `confirm_lesson`, `invalidate_lesson`, `report_lesson_feedback`; элементы обрезаются от пробелов, пустые отбрасываются, дубликаты сворачиваются). Неизвестное имя — ошибка конфигурации: сервер отказывается стартовать и печатает допустимые имена (fail-fast). Ресурсы (`rag://status`, `rag://sources`) и промпты (`investigate_issue`, `explore_repo`) этой переменной не фильтруются и регистрируются всегда. |
 
 Подключение клиентов — в [MCP.md](MCP.md) и [AGENTS.md](AGENTS.md).
 

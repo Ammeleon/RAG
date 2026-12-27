@@ -160,9 +160,12 @@
   обрезанным и скрабнутым превью запроса (полный текст никогда не хранится),
   фильтру, длительностью, числом результатов, токенами и флагом `cached`;
   на каждую операцию памяти агентов — событие `lesson_save` /
-  `lesson_search` / `lesson_update` / `lesson_confirm` / `lesson_invalidate`
+  `lesson_search` / `lesson_update` / `lesson_confirm` / `lesson_invalidate` /
+  `lesson_contradictions` / `lesson_reuse`
   (с `principal` и `request_id`; содержимое уроков и тексты запросов —
-  только обрезанное превью, как у поиска);
+  только обрезанное превью, как у поиска; `lesson_reuse` несёт замаскированное
+  имя агента и превью заметки после скрабки, `lesson_contradictions` —
+  только счётчики);
   отдельно — ошибки (`error`), предупреждения (`acl_warning`), события прав
   (`acl_file_permissions`, `acl_reload_error`);
 - **журнал индексации** (поток `indexing`): добавления/обновления документов

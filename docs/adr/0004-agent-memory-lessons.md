@@ -164,7 +164,8 @@ TTL-истечение: запись остаётся в хранилище, н�
 Все эндпоинты за заголовком `x-api-key` (401 без ключа), канал запроса —
 заголовок `X-RAG-Channel` (нормализация как у существующих роутов), каждая
 операция журналируется событием (`lesson_save`, `lesson_search`,
-`lesson_update`, `lesson_confirm`, `lesson_invalidate`) с `principal` и
+`lesson_update`, `lesson_confirm`, `lesson_invalidate`, `lesson_contradictions`,
+`lesson_reuse`) с `principal` и
 `request_id`. Пути добавляются в `_QUOTA_PATHS` middleware квот; токены
 ответа `/lessons/search` учитываются в дневной квоте как у `/search`.
 При выключенной функции роутер не регистрируется — путей нет (404),
@@ -256,25 +257,26 @@ dense-точка записи удаляется из коллекции.
 
 ### Контракт MCP и SDK
 
-Пять инструментов-прокси к REST (MCP-сервер ключ не валидирует — принуждение
+Шесть инструментов-прокси к REST (MCP-сервер ключ не валидирует — принуждение
 живёт только в API, тот же принцип, что у документной поверхности):
 `save_lesson`, `search_lessons`, `update_lesson`, `invalidate_lesson`,
-`confirm_lesson`. Аннотации объявляются буквально: чтение —
-`readOnlyHint=True, idempotentHint=True`; `save_lesson` —
+`confirm_lesson`, `report_lesson_feedback`. Аннотации объявляются буквально:
+чтение — `readOnlyHint=True, idempotentHint=True`; `save_lesson` —
 `readOnlyHint=False, idempotentHint=False` (идемпотентность только при
-`event_id`); `update_lesson` — `idempotentHint=False` (каждый вызов — новая
-ревизия); `confirm_lesson`/`invalidate_lesson` — `idempotentHint=True`
+`event_id`); `update_lesson`/`report_lesson_feedback` — `idempotentHint=False`
+(каждая ревизия — новая версия, каждый feedback добавляет одну запись аудита);
+`confirm_lesson`/`invalidate_lesson` — `idempotentHint=True`
 (повторный вызов оставляет то же состояние). Результаты `search_lessons`
 оборачиваются механизмом `_wrap_untrusted` (тексты уроков — недоверенный
 вход). Имена добавляются в `TOOL_NAMES` и в таблицы docs.
 
 SDK-клиенты (Python и TypeScript) получают методы `save_lesson`,
-`search_lessons`, `update_lesson`, `invalidate_lesson`, `confirm_lesson` —
-тонкие обёртки над REST-эндпоинтами; контракт совместим со старыми клиентами
-(новые эндпоинты аддитивны). Автоматический сбор опыта (клиентский модуль,
-очередь событий, повторная доставка) — отдельный этап; эндпоинты и идемпотентность
-по `event_id` спроектированы так, что сборщик может быть добавлен без изменения
-контракта сервера.
+`search_lessons`, `update_lesson`, `invalidate_lesson`, `confirm_lesson`,
+`report_lesson_feedback` — тонкие обёртки над REST-эндпоинтами; контракт
+совместим со старыми клиентами (новые эндпоинты аддитивны). Автоматический
+сбор опыта (клиентский модуль, очередь событий, повторная доставка)
+реализован как отдельный опциональный модуль Python SDK — см. приложение
+«Итерация 2» ниже.
 
 ### Конфигурация
 
@@ -284,12 +286,17 @@ SDK-клиенты (Python и TypeScript) получают методы `save_le
 | `RAG_LESSONS_FILE` | `/lessons/lessons.json` | путь JSON-хранилища (том `rag-lessons`, writable для api) |
 | `RAG_LESSONS_COLLECTION` | `lessons` | dense-коллекция векторного хранилища |
 | `RAG_LESSONS_SIM_THRESHOLD` | `0.5` | порог Jaccard для флага `possible_duplicates` |
+| `RAG_LESSONS_CONTRADICTION_PROBLEM_SIM` | `0.6` | порог сходства проблем для связи-противоречия |
+| `RAG_LESSONS_CONTRADICTION_SOL_SIM` | `0.3` | порог расхождения решений (одна семья фиксов — не противоречие) |
+| `RAG_LESSONS_CONTRADICTION_LIMIT` | `5` | максимум связей-противоречий на запись |
 
 Битый или нечитаемый файл при включённой функции роняет старт api
 (fail-fast, паттерн `RAG_ACL_FILE`). Секреты в записи урока не хранятся
 преднамеренно: поля ограничены по размеру и трактуются как недоверенный
 вход; фильтрация секретов на стороне отправителя — обязанность клиента,
-пишущего уроки (документируется в README и docs).
+пишущего уроки (документируется в README и docs), а сервер повторно
+проверяет входные данные при каждом сохранении/ревизии и отвергает
+секето-подобное содержимое кодом 400 (см. приложение «Итерация 2»).
 
 ## Последствия
 
@@ -300,8 +307,8 @@ SDK-клиенты (Python и TypeScript) получают методы `save_le
   бэкап уровня томов покрывает файл, интеграция в бандлы `rag.backup` —
   отдельный шаг (описан в BACKUP-RESTORE.md как ограничение первой итерации).
 - `/status` при включённой функции получает аддитивную секцию `lessons`
-  (`{"enabled": true, "records", "by_status"}`) — форма ответа без функции
-  не меняется.
+  (`{"enabled": true, "records", "by_status", "contradictions_pending"}`) —
+  форма ответа без функции не меняется.
 - Квоты и rate limit покрывают новые эндпоинты; токены выдачи
   `/lessons/search` учитываются в дневной квоте principal'а.
 - Эксплуатационная сложность: файл — единственный писатель (api); горизонтальное
@@ -345,11 +352,50 @@ SDK-клиенты (Python и TypeScript) получают методы `save_le
   запись).
 - REST: `rag/api/routes/lessons.py` + `rag/api/services/lessons.py`;
   права: `rag/acl.py` (поле `rights`, `RightError`).
-- MCP: `rag/mcp/server.py` (5 инструментов) + `rag/mcp/toolnames.py`.
+- MCP: `rag/mcp/server.py` (6 инструментов) + `rag/mcp/toolnames.py`.
 - SDK: `sdk/python/rag_client.py`, `sdk/typescript/rag-client.ts`.
 - Конфигурация: `rag/api/settings.py`, `.env.example`,
   [CONFIGURATION.md](../CONFIGURATION.md); том — `docker-compose.yml`.
 - Тесты: `tests/test_lessons.py`, `tests/test_lessons_api.py`,
-  `tests/test_lessons_mcp.py`.
+  `tests/test_lessons_mcp.py`, `tests/test_lessons_collector.py`,
+  `tests/test_lessons_e2e.py`.
 - Автоматический сбор опыта (клиентский модуль поверх `event_id`) —
-  следующий этап; контракт сервера для него уже готов.
+  реализован как опциональный модуль Python SDK; см. приложение
+  «Итерация 2».
+
+## Приложение: итерация 2 (автосбор, противоречия, обратная связь)
+
+Первая итерация дала хранилище, жизненный цикл и поиск; итерация 2 замыкает
+контракт автосбора без изменения контракта сервера (эндпоинты аддитивны,
+новые пути добавлены в `_QUOTA_PATHS`):
+
+- **Повторная проверка секретов на сервере.** При каждом сохранении/ревизии
+  входные данные проверяются теми же паттернами (`rag.secrets.scrub_secrets`);
+  секето-подобное содержимое отвергается кодом 400 с указанием только имён
+  полей (значения не попадают ни в ответ, ни в журнал). Клиентский коллектор
+  скрабит секреты до постановки в очередь — два независимых слоя защиты.
+- **Противоречия.** При сохранении/ревизии сервер детерминированно (без LLM)
+  ищет подтверждённые уроки той же области с той же проблемой, но
+  расходящимся решением (пороги `RAG_LESSONS_CONTRADICTION_PROBLEM_SIM` /
+  `RAG_LESSONS_CONTRADICTION_SOL_SIM`, Jaccard по терминам) и связывает записи
+  опциональным полем `contradictions` (version-токены обеих сторон). Обе
+  версии сохраняются: подтверждённый урок автоматически не перезаписывается и
+  не отзывается. Очередь на проверку — `POST /lessons/contradictions` (право
+  `confirm`; отчёт самодостаточен: тексты черновиков и решения передаются
+  вместе со связями), журнал — `lesson_contradictions` (только счётчики).
+- **Обратная связь о повторном использовании.** `POST /lessons/feedback`
+  (право `write`, исход `helpful`/`not_helpful`/`neutral`) — запись урока не
+  мутируется никогда; единственный путь в `confirmed` остаётся явная
+  операция `confirm`. Исход и скрабленное превью заметки уходят в аудит
+  (`lesson_reuse`).
+- **Клиентский коллектор.** `sdk/python/rag_lessons_collector.py` —
+  опциональный модуль на стороне агента: очередь событий (schema v1,
+  allowlist полей, детерминированный `event_id` из `kb|repo|task_id|revision`),
+  детерминированная сборка черновика без LLM, персистентная очередь с
+  TTL/overflow, доставка с backoff и наблюдаемым исчерпанием попыток
+  (`retry_exhausted()`), ни один публичный метод не бросает исключений.
+  По умолчанию выключен (`RAG_LESSONS_COLLECTOR_ENABLED`), независимо от
+  серверной функции памяти. Пример — `examples/lesson-collector/`.
+- **MCP и SDK.** Инструмент `report_lesson_feedback` (19-й) и методы
+  `report_lesson_feedback` / `reportLessonFeedback` в Python/TypeScript
+  клиентах.
