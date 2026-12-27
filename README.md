@@ -11,7 +11,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 license"></a>
-  <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://img.shields.io/github/v/release/Ascaronus/RAG" alt="Latest release"></a>
+  <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://ragengine.dev/release.svg" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/self--hosted-yes-2e8b57" alt="Self-hosted">
   <img src="https://img.shields.io/badge/GPU-not_required-2e8b57" alt="No GPU required">
   <img src="https://img.shields.io/badge/integrations-MCP%20%7C%20REST-555555" alt="MCP and REST">

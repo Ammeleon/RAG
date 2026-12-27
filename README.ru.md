@@ -8,7 +8,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Лицензия Apache 2.0"></a>
-  <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://img.shields.io/github/v/release/Ascaronus/RAG" alt="Последний релиз"></a>
+  <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://ragengine.dev/release.svg" alt="Последний релиз"></a>
   <img src="https://img.shields.io/badge/self--hosted-yes-2e8b57" alt="На своём сервере">
   <img src="https://img.shields.io/badge/GPU-not_required-2e8b57" alt="Видеокарта не нужна">
   <img src="https://img.shields.io/badge/integrations-MCP%20%7C%20REST-555555" alt="MCP и REST">
