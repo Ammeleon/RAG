@@ -101,14 +101,17 @@ RAG/
 ├── eval/                    # оценка качества retrieval: gs_eval.py, cmp_live.py, gs_diag.py
 │                            #   (golden set приватный, в git не коммитится; см. eval/README.md)
 ├── sdk/
-│   ├── python/              # SDK без зависимостей (rag_client.py + rag_lessons_collector.py, stdlib only)
+│   ├── python/              # SDK без зависимостей (rag_client.py, rag_lessons_collector.py,
+│   │                        #   rag_mcp_client.py, rag_lessons_bridge.py; stdlib only)
 │   └── typescript/          # SDK на fetch (rag-client.ts, Node 18+)
 ├── examples/                # примеры: plugins (src-layout-пакеты с entry points
 │                            #   группы rag.plugins: echo-source, wiki-processor;
 │                            #   гайд — docs/PLUGIN-SDK.md), rest-api (демо универсального
 │                            #   REST-коннектора), retrieval-providers (txtai как внешний
-│                            #   провайдер поиска), lesson-collector (автосбор опыта
-│                            #   из событий задачи внешним агентом)
+│                            #   провайдер поиска), lesson-collector (ручной сценарий:
+│                            #   встраивание коллектора в своего агента), agent-lessons
+│                            #   (автосбор опыта из сессий CLI-агентов: хуки Claude Code /
+│                            #   Codex / Gemini CLI, плагин OpenCode, CLI-агностичный мост)
 ├── scripts/                 # install.sh, install.ps1, backup.sh, restore.sh, package.sh (tar/deb)
 ├── docker/                  # Dockerfile'ы сервисов + закреплённые requirements
 │                            #   (indexer.Dockerfile, api.Dockerfile, mcp.Dockerfile, web.Dockerfile,

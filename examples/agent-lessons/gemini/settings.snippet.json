@@ -1,0 +1,43 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "rag-lessons",
+            "type": "command",
+            "command": "python C:/path/to/examples/agent-lessons/rag_hook.py --cli gemini",
+            "timeout": 25000
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "exit",
+        "hooks": [
+          {
+            "name": "rag-lessons",
+            "type": "command",
+            "command": "python C:/path/to/examples/agent-lessons/rag_hook.py --cli gemini",
+            "timeout": 25000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "name": "rag-lessons",
+            "type": "command",
+            "command": "python C:/path/to/examples/agent-lessons/rag_hook.py --cli gemini",
+            "timeout": 25000
+          }
+        ]
+      }
+    ]
+  }
+}

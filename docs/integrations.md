@@ -59,7 +59,8 @@ MCP-сервер (порт `8081`, streamable HTTP, endpoint `/mcp`) предо�
 `list_knowledge_bases`, `get_index_status`, `get_source_status`) и 6 памяти
 агентов (`save_lesson`, `search_lessons`, `update_lesson`, `confirm_lesson`,
 `invalidate_lesson`, `report_lesson_feedback`; работают при включённой на API
-`RAG_LESSONS_ENABLED`), 2 ресурса и 2 промпта. Полный
+`RAG_LESSONS_ENABLED`; автосбор опыта из CLI-агентов —
+[пример адаптеров](../examples/agent-lessons/README.md)), 2 ресурса и 2 промпта. Полный
 список и сигнатуры — в [MCP.md](MCP.md); набор инструментов настраивается
 переменной `RAG_MCP_TOOLS` ([CONFIGURATION.md](CONFIGURATION.md)).
 
@@ -1122,3 +1123,6 @@ streamable HTTP.
 - [AGENTS.md](AGENTS.md) — как ИИ-агентам пользоваться сервисом.
 - [SDK Python](../sdk/python/README.md) · [SDK TypeScript](../sdk/typescript/)
   — клиентские библиотеки.
+- [Пример: автосбор опыта](../examples/agent-lessons/README.md) — адаптеры
+  CLI-агентов (хуки Claude Code / Codex / Gemini CLI, плагин OpenCode),
+  CLI-агностичный мост и матрица совместимости.

@@ -1,0 +1,50 @@
+// OpenCode config registering the RAG lessons plugin (object form).
+//
+// Merge this into opencode.json / opencode.jsonc (project root) or into
+// ~/.config/opencode/opencode.json. The alternative registration is the
+// directory form: copy the `opencode/` directory of this example to
+// `.opencode/plugins/rag-lessons/` (the host then provides the
+// `@opencode/plugin` module); the `options` block below works the same way
+// through the plugin's own config.
+//
+// Replace every C:/path/to/... placeholder with an absolute path to your
+// checkout before use.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      // Directory plugin form: the path points at the directory holding
+      // index.ts (this example). An absolute file:// URL is required.
+      "package": "file:///C:/path/to/RAG/examples/agent-lessons/opencode",
+      "options": {
+        // Master switch. Omitted -> the environment flag
+        // RAG_LESSONS_COLLECTOR_ENABLED (truthy: 1/true/yes/on); the default
+        // is OFF -- collection never starts by itself.
+        "enabled": true,
+
+        // Path to sdk/python/rag_lessons_bridge.py -- the single delivery
+        // point. Omitted -> env RAG_LESSONS_BRIDGE; if still unresolved the
+        // plugin warns once in the console and stays a no-op.
+        "bridge": "C:/path/to/RAG/sdk/python/rag_lessons_bridge.py",
+
+        // Interpreter for the bridge. Omitted -> env RAG_LESSONS_PYTHON,
+        // otherwise "python" on Windows and "python3" elsewhere. Point it at
+        // the repository venv when the global interpreter differs:
+        // "python": "C:/path/to/RAG/.venv/Scripts/python.exe",
+
+        // MCP endpoint the bridge uses for save_lesson. Omitted -> env
+        // RAG_MCP_URL (the client default is http://127.0.0.1:8081/mcp).
+        "mcpUrl": "http://127.0.0.1:8081/mcp",
+
+        // Lesson scope filters (knowledge base / repository). Omitted ->
+        // env RAG_LESSONS_KB / RAG_LESSONS_REPO.
+        "kb": "infra",
+        "repo": "Ascaronus/RAG",
+
+        // Bridge timeout in milliseconds (default 25000). The plugin spawns
+        // the bridge fire-and-forget with this kill timeout:
+        // "timeoutMs": 25000
+      }
+    }
+  ]
+}

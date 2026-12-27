@@ -155,8 +155,11 @@ api-сервис монтирует том repos read-only, файл попад�
 [MCP.md](MCP.md), права ключей (`rights`) — раздел «Скоупы доступа» выше.
 Автоматический сбор опыта — отдельный опциональный модуль на стороне
 клиента/SDK (коллектор событий, по умолчанию выключен независимо от серверной
-функции): пример и переменные `RAG_LESSONS_COLLECTOR_ENABLED` /
-`RAG_LESSONS_QUEUE` — в `sdk/python/README.md`.
+функции); для CLI-агентов поверх коллектора работает CLI-агностичный мост
+`sdk/python/rag_lessons_bridge.py` (клиентские переменные — на стороне
+агента), готовые адаптеры — `examples/agent-lessons/`. Пример и переменные
+`RAG_LESSONS_COLLECTOR_ENABLED` / `RAG_LESSONS_QUEUE` — в
+`sdk/python/README.md`.
 
 ## Квоты и лимиты
 

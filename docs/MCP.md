@@ -702,8 +702,14 @@ const resp = await client.search("как устроен индексатор?", 
 `search_lessons`, `update_lesson`, `confirm_lesson`, `invalidate_lesson`,
 `report_lesson_feedback` (в TypeScript — camelCase: `reportLessonFeedback`).
 Автоматический сбор опыта со стороны клиента — отдельный опциональный модуль
-Python SDK (`sdk/python/rag_lessons_collector.py`, по умолчанию выключен):
-пример и схема событий — в `sdk/python/README.md`.
+Python SDK (`sdk/python/rag_lessons_collector.py`, по умолчанию выключен).
+Для CLI-агентов поверх коллектора работает CLI-агностичный мост
+`sdk/python/rag_lessons_bridge.py` (единая точка входа хуков и плагинов;
+доставка черновика через MCP-инструмент `save_lesson` — транспорт по
+умолчанию — или REST; клиент `sdk/python/rag_mcp_client.py`); готовые
+адаптеры (хуки Claude Code / Codex / Gemini CLI, плагин OpenCode) и матрица
+совместимости — в `examples/agent-lessons/`. Примеры и схема событий — в
+`sdk/python/README.md`.
 Схемы интеграций с внешними LLM-сервисами (Ollama, LM Studio,
 OpenAI-compatible) — в [integrations.md](integrations.md).
 

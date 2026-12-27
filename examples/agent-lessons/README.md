@@ -1,0 +1,247 @@
+# Пример: автоматический сбор опыта из сессий CLI-агентов (хуки)
+
+Тонкие адаптеры, которые ловят события сессий CLI-агентов (Claude Code,
+Codex, Gemini CLI, OpenCode и любой CLI с командными хуками) и зовут
+единый CLI-агностичный мост
+[`sdk/python/rag_lessons_bridge.py`](../../sdk/python/rag_lessons_bridge.py).
+Адаптеры только переводят hook-события в события схемы v1 и вызывают мост;
+очередь, скрабка секретов, детерминированная сборка черновика и доставка
+остаются в SDK — см.
+[`examples/lesson-collector/`](../lesson-collector/README.md) и
+[`sdk/python/README.md`](../../sdk/python/README.md) (раздел «Автоматический
+сбор опыта»).
+
+## Схема
+
+```
+[CLI-агент] --hooks--> [rag_hook.py / плагин OpenCode] --events JSON-->
+[rag_lessons_bridge.py] --LessonCollector (скрабка, очередь)-->
+[MCP save_lesson] --> [RAG: черновик] --confirm_lesson--> [поиск]
+                        (только с явного согласия владельца)
+```
+
+Мост — единственная точка доставки. Хук-адаптеры ничего не решают о уроке:
+они переводят payload хука CLI в события и печатают подтверждение, если мост
+сохранил черновик (`lesson_ids` в статусе моста).
+
+## Матрица совместимости
+
+Статусы — честные, как в
+[`docs/integrations.md`](../../docs/integrations.md):
+✅ — проверено фактически; 🟡 — конфиг составлен по официальной документации
+инструмента, живая клиентская проверка — на машине оператора.
+
+| CLI | Способ | Статус | Примечание |
+|---|---|---|---|
+| OpenCode | плагин V2 (`opencode/index.ts`) | ✅ | живой e2e проверен (OpenCode 2.1.4): сессия → плагин → мост → очередь → черновик на сервере; сбой сервера → очередь, восстановление — следующим вызовом |
+| Claude Code | хуки Stop / SessionEnd / PostToolUse | 🟡 | по официальной документации |
+| Codex | `hooks.json` | 🟡 | SessionEnd: только command, таймаут ≤ 3 с; хуки проходят review/trust (`/hooks`) |
+| Gemini CLI | `settings.json` | 🟡 | SessionEnd — best effort (CLI не ждёт хук) |
+| DeepSeek Harness (dsh) | MCP-коннектор `@deepseek-ai/dsh-mcp-client`; авто-сбор через собственный плагин или обёртку headless `--json` | 🟡 | память по MCP задокументирована официально; встроенных session-хуков у dsh нет |
+| Прочие CLI с командными хуками | `--cli generic` | 🟡 | события схемы v1 подаются напрямую через stdin |
+| CLI без хуков | MCP-инструмент `save_lesson` + конвенция AGENTS.md | ✅ | серверный инструмент, покрыт тестами репозитория |
+
+## Что где лежит
+
+| Файл | Назначение | Куда попадает |
+|---|---|---|
+| `rag_hook.py` | translator-хук: `--cli claude-code/codex/gemini/generic` | остаётся в репозитории, пути в конфигах — абсолютные |
+| `opencode/index.ts` | плагин OpenCode V2 | `.opencode/plugins/rag-lessons/` или через `plugins` в `opencode.json(c)` |
+| `opencode/opencode.snippet.jsonc` | пример регистрации плагина с options | мержится в `opencode.json(c)` |
+| `claude-code/settings.snippet.json` | хуки Claude Code | мержится в `~/.claude/settings.json` или проектный `.claude/settings.json` |
+| `codex/hooks.snippet.json` | хуки Codex | мержится в `~/.codex/hooks.json` или `.codex/hooks.json` |
+| `gemini/settings.snippet.json` | хуки Gemini CLI | мержится в `.gemini/settings.json` или `~/.gemini/settings.json` |
+
+Во всех сниппетах пути — явные плейсхолдеры `C:/path/to/...`; замените их
+абсолютными путями до использования. Конфиги CLI мержат слои (проектный
+перекрывает пользовательский); хуки разных слоёв складываются, а не
+заменяют друг друга.
+
+## Быстрый старт
+
+Сбор выключен по умолчанию (opt-in). Переменные окружения:
+
+| Переменная | Значение |
+|---|---|
+| `RAG_LESSONS_COLLECTOR_ENABLED` | opt-in флаг (truthy: `1`/`true`/`yes`/`on`) |
+| `RAG_MCP_URL` | MCP-эндпоинт для доставки (по умолчанию `http://127.0.0.1:8081/mcp`) |
+| `RAG_API_KEY` | ключ API для MCP/REST-транспорта |
+| `RAG_LESSONS_KB` / `RAG_LESSONS_REPO` | области урока по умолчанию |
+| `RAG_LESSONS_QUEUE` | файл очереди (по умолчанию `~/.rag/lessons-queue.json`) |
+| `RAG_LESSONS_BRIDGE` | путь к мосту (читает хук и плагин OpenCode) |
+| `RAG_LESSONS_PYTHON` | интерпретатор моста (читает плагин OpenCode) |
+
+Ручная проверка моста (из корня репозитория; на сервере должна быть включена
+память — `RAG_LESSONS_ENABLED`):
+
+```bash
+echo '[{"event_id": "manual-1", "kind": "task_end", "task_id": "demo-task",
+       "outcome": "success", "title": "Demo task", "goal": "verify the bridge"}]' |
+  .venv/Scripts/python sdk/python/rag_lessons_bridge.py --enabled --json
+```
+
+Статус — одна JSON-строка; код возврата всегда 0. Без живого сервера
+событие останется в очереди и доставится при следующем удачном вызове —
+это штатное поведение персистентной очереди.
+
+## Подключение по CLI
+
+### OpenCode (плагин V2)
+
+Скопируйте каталог `opencode/` в `.opencode/plugins/rag-lessons/` или
+зарегистрируйте каталог через `plugins` в `opencode.json(c)` с блоком
+`options` (см. `opencode/snippet.jsonc` — точный пример с комментариями).
+Плагин слушает события жизненного цикла исполнения сессии: ошибки
+инструментов буферизуются по сессии (не более 20) и вместе с `task_end` /
+`task_failure` уходят в мост на каждом завершении исполнения. Вызов моста —
+fire-and-forget: отсутствие интерпретатора или таймаут не влияют на цикл
+агента. Плагин выключен, пока `enabled` не включён явно (option или env).
+Схема событий проверена живым прогоном на OpenCode 2.1.4: идентификатор
+сессии лежит в поле `data` события `session.execution.*`; плагин читает его
+защитно (`data` → `properties` → верхний уровень), поэтому дрейф схемы
+между версиями CLI не приводит к потере событий.
+
+### Claude Code
+
+Смерджьте `claude-code/settings.snippet.json` в `~/.claude/settings.json`
+(глобально) или `.claude/settings.json` (проект). События: `Stop` (конец
+хода — `task_end`), `SessionEnd` (добивающий вызов с `--force`),
+`PostToolUse` с matcher `Bash` (ошибки shell-команд — `attempt`). Хук сам
+ничего не включает: добавьте `RAG_LESSONS_COLLECTOR_ENABLED=1` в окружение
+или флаг `--enabled` в команде.
+
+### Codex
+
+Смерджьте `codex/hooks.snippet.json` в `~/.codex/hooks.json` или
+`.codex/hooks.json` (документация: `developers.openai.com/codex/hooks`).
+Особенности:
+
+- неуправляемые хуки требуют review и trust: после правки конфига выполните
+  `/hooks` в CLI и доверьте хук `rag-lessons`;
+- таймауты в секундах: Stop — 30, PostToolUse — 30, **SessionEnd — 3**
+  (лимит Codex: 1–3 с, всегда синхронный);
+- доставка на SessionEnd может не успеть в лимит — недоставленное останется
+  в очереди моста и доберётся на следующем вызове (очередь персистентная);
+- stdout хука на Stop — только JSON (plain text невалиден): хук печатает
+  `{"systemMessage": ...}` с предложением подтвердить урок.
+
+### Gemini CLI
+
+Смерджьте `gemini/settings.snippet.json` в `.gemini/settings.json`
+(проект) или `~/.gemini/settings.json` (пользователь). Особенности:
+
+- таймауты — в **миллисекундах** (в сниппете 25000);
+- SessionEnd — best effort: CLI не ждёт завершения хука, поэтому недоставка
+  нормальна — очередь моста доберёт на следующем вызове;
+- у AfterAgent в payload нет документированного `session_id`, поэтому
+  task_id — детерминированный ключ `gemini-<sha1(cwd)[:8]>-<YYYY-MM-DD>`,
+  а event_id хеширует ответ: повтор одного и того же payload дедуплицируется
+  коллектором;
+- stdout хука — JSON-протокол CLI; не-JSON вывод CLI трактует как
+  `systemMessage`, поэтому предложение подтвердить урок видно владельцу.
+
+### DeepSeek Harness (dsh)
+
+Два уровня подключения (полный конфиг и детали — в
+[`docs/integrations.md`](../../docs/integrations.md), раздел «10. DeepSeek
+Harness (dsh)»):
+
+1. **Память по MCP-коннектору** (путь «CLI без хуков»): официальный плагин
+   `@deepseek-ai/dsh-mcp-client` подключает RAG как MCP-сервер
+   (транспорт `streamable-http`), и агент получает инструменты вида
+   `mcp__rag__save_lesson` / `mcp__rag__search_lessons`. Строка конфига
+   профиля (`cordis.patch.yml`, либо Settings / вкладка Connectors в Web
+   UI):
+
+   ```yaml
+   - id: mcp-rag
+     name: '@deepseek-ai/dsh-mcp-client'
+     config:
+       serverName: rag
+       transport: streamable-http
+       url: http://<host>:8081/mcp
+   ```
+
+2. **Авто-сбор**: встроенных session-хуков у dsh нет (архитектура
+   «everything is a plugin», Cordis). Два пути: собственный плагин профиля,
+   дёргающий мост на событиях завершения сессии/задачи, либо обёртка над
+   `dsh --profile headless --json` (JSONL-события `tool_call` / `status` /
+   `final`), переводящая их в события схемы v1 и подающая в мост
+   `rag_lessons_bridge.py` через stdin (альтернатива — `rag_hook.py
+   --cli generic`: адаптер прокидывает события схемы v1 как есть).
+
+Статус 🟡: dsh — developer preview (в README объявлены ломающие изменения);
+оба пути составлены по официальной документации, живая проверка не
+выполнялась.
+
+### Прочие CLI с командными хуками (`--cli generic`)
+
+Любой CLI, который умеет запускать команду на событие и передавать JSON в
+stdin: подключайте `rag_hook.py --cli generic`. Payload должен уже быть
+событием схемы v1 (объект, массив или `{"events": [...]}`) — валидацию
+делает коллектор, адаптер только прокидывает. Статус моста печатается как
+есть (одна строка JSON).
+
+### CLI без хуков
+
+Используйте MCP-инструмент `save_lesson` напрямую (конвенция подключения —
+[`docs/AGENTS.md`](../../docs/AGENTS.md), секция «Память агентов») или
+встраивайте `LessonCollector` в своего агента по примеру
+[`examples/lesson-collector/`](../lesson-collector/README.md).
+
+## Подтверждение урока
+
+Черновик сохраняется автоматически (это делает мост через `save_lesson`),
+но черновик **не виден в поиске**, пока не подтверждён. Подтверждение
+опыта — решение владельца:
+
+1. хук печатает предложение подтвердить (Claude Code / Gemini CLI — строка
+   текста, Codex — `systemMessage`, OpenCode — push-уведомление сессии);
+2. плагин OpenCode дополнительно добавляет одноразовое напоминание в
+   контекст следующей сборки: спросить владельца, подтверждать ли черновик;
+3. `confirm_lesson` вызывается **только при явном согласии владельца**;
+   при отказе или молчании черновик остаётся черновиком.
+
+RAG не подтверждает опыт сам: высокий `confidence` подтверждением не
+является, подтверждение — явная операция уполномоченного клиента (право
+`confirm`). Подробности жизненного цикла записи —
+[`docs/AGENTS.md`](../../docs/AGENTS.md) и
+[`docs/API.md`](../../docs/API.md).
+
+## Гарантии и ограничения
+
+- **Opt-in по умолчанию выключен**: без `--enabled` /
+  `RAG_LESSONS_COLLECTOR_ENABLED` хук не спавнит мост вообще (ни процесса,
+  ни сети, ни вывода); плагин OpenCode без `enabled` не подписывается ни на
+  что.
+- **Всегда exit 0**: и хук, и мост никогда не роняют задачу агента; любая
+  ошибка (таймаут, кривой payload, мёртвый интерпретатор) — тихий выход.
+- **Скрабка секретов до очереди**: коллектор заменяет secret-форматы и
+  e-mail на `[REDACTED]` до записи в очередь; сервер дополнительно
+  перепроверяет каждое сохранение. Содержимое событий не печатается.
+- **Персистентная очередь** `~/.rag/lessons-queue.json` переживает таймауты
+  хуков и перезапуски: недоставленное доберётся при следующем вызове моста.
+- **Codex SessionEnd ≤ 3 с**: если доставка не успела, событие остаётся в
+  очереди (хук даёт subprocess-бюджет 2.5 с и `--force`).
+- **Gemini SessionEnd — best effort**: CLI не ждёт хук; недоставленное
+  доберёт персистентная очередь.
+- **Идемпотентность event_id**: повторы Stop/PostToolUse в пределах минуты
+  дедуплицируются (minute bucket); AfterAgent у Gemini хеширует ответ —
+  повтор того же payload отвергается коллектором на любом расстоянии.
+- **Известное ограничение**: теги и ссылки, содержащие запятую,
+  разбиваются сервером на несколько (параметр `tags`/`links` — строка через
+  запятую на поверхности `save_lesson`).
+- Обрезки: строковые поля событий ≤ 1800 символов (лимит схемы 2000),
+  выдержки команды/ошибки в attempt ≤ 600 — payload никогда не будет
+  отвергнут из-за размера.
+
+## Ссылки
+
+- [`docs/AGENTS.md`](../../docs/AGENTS.md) — секция «Память агентов»
+  (инструменты `save_lesson` / `confirm_lesson`, права, жизненный цикл);
+- [`sdk/python/README.md`](../../sdk/python/README.md) — коллектор, мост,
+  схема событий v1;
+- [`examples/lesson-collector/`](../lesson-collector/README.md) — ручной
+  пример использования коллектора;
+- [`docs/integrations.md`](../../docs/integrations.md) — матрица
+  MCP/REST-подключений и конвенция статусов.
