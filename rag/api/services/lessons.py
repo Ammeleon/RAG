@@ -46,6 +46,16 @@ _LOCK = threading.Lock()
 # (the core content; metadata like author/confidence stays out of the count).
 _TEXT_FIELDS = ("title", "context", "solution", "result", "mistakes")
 
+# The fields the server-side secret re-check covers (every text the client
+# controls: the core content, the origin label, the author and the list
+# items; the lifecycle/metadata fields are server-owned).
+_SECRET_CHECK_FIELDS = ("title", "context", "solution", "result", "mistakes",
+                        "source", "author")
+# The reuse-feedback outcomes (the /lessons/feedback contract): the agent
+# that re-applied a lesson reports how it went; the lesson status NEVER
+# changes from a report (an explicit confirmation stays the only path).
+FEEDBACK_OUTCOMES = ("helpful", "not_helpful", "neutral")
+
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -63,6 +73,26 @@ def _clean(value):
         value = value.strip()
         return value or None
     return value
+
+
+def _secret_violations(rec: dict) -> list:
+    """The NAMES of the record fields that still carry secret-like values.
+
+    The server-side re-check of the automatic-collection contract: the client
+    scrubs secrets and personal data before sending (its duty), the server
+    verifies. Only field names are reported -- the matched content never
+    leaves this function, so the rejection message cannot leak the secret.
+    """
+    out = []
+    for field in _SECRET_CHECK_FIELDS:
+        if lessons.secret_value_count(rec.get(field)) > 0:
+            out.append(field)
+    for field in ("tags", "evidence"):
+        for item in rec.get(field) or []:
+            if lessons.secret_value_count(item) > 0:
+                out.append(f"{field}[]")
+                break
+    return out
 
 
 def _load() -> dict:
@@ -301,6 +331,15 @@ def _save(req, principal) -> dict:
         source=req.source, evidence=req.evidence, author=req.author,
         kb=kb, repo=repo, confidence=req.confidence,
         ttl_seconds=req.ttl_seconds, event_id=req.event_id)
+    # the server-side secret re-check (the automatic-collection contract):
+    # the client scrubs before sending, the server rejects a record that
+    # still carries secret-like values -- field NAMES only, never content
+    violations = _secret_violations(rec)
+    if violations:
+        raise lessons.LessonValidationError(
+            "secret-like content detected in fields: "
+            + ", ".join(sorted(violations))
+            + "; scrub secrets (and personal data) before saving the lesson")
     with _LOCK:
         store = _load()
         # the visibility-filtered view: an idempotency or duplicate match on
@@ -316,14 +355,16 @@ def _save(req, principal) -> dict:
                 return {"ok": True, "id": existing["id"],
                         "status": existing["status"],
                         "revision": existing["revision"], "created": False,
-                        "duplicate": False, "possible_duplicates": []}
+                        "duplicate": False, "possible_duplicates": [],
+                        "contradictions": 0}
         existing = lessons.find_duplicate(visible, rec)
         if existing is not None:
             # same access area + same content hash: duplicate, no second record
             return {"ok": True, "id": existing["id"],
                     "status": existing["status"],
                     "revision": existing["revision"], "created": False,
-                    "duplicate": True, "possible_duplicates": []}
+                    "duplicate": True, "possible_duplicates": [],
+                    "contradictions": 0}
         # the LLM-free near-duplicate heuristic: same scope, different hash,
         # Jaccard over the main text >= the threshold. Both records are kept;
         # the flag only binds them for review (a confirmed record is never
@@ -333,12 +374,23 @@ def _save(req, principal) -> dict:
             threshold=settings.LESSONS_SIM_THRESHOLD)
         if dups:
             rec["possible_duplicate"] = True
+        # the contradiction review links (the automatic-collection contract):
+        # a draft stating the same problem as a confirmed lesson with a
+        # DIFFERENT fix is linked for review; both records stay untouched
+        contra = lessons.contradicting_records(
+            rec, list(visible.values()),
+            problem_threshold=settings.LESSONS_CONTRADICTION_PROBLEM_SIM,
+            solution_threshold=settings.LESSONS_CONTRADICTION_SOL_SIM,
+            limit=settings.LESSONS_CONTRADICTION_LIMIT)
+        if contra:
+            rec["contradictions"] = contra
         store[rec["id"]] = rec
         _save_store(store)
     return {"ok": True, "id": rec["id"], "status": rec["status"],
             "revision": rec["revision"], "created": True, "duplicate": False,
             "possible_duplicates": [{"id": d["id"], "title": d["title"]}
-                                    for d in dups]}
+                                    for d in dups],
+            "contradictions": len(contra)}
 
 
 def save_lesson(req, channel: str = "api", principal=None) -> dict:
@@ -367,7 +419,8 @@ def save_lesson(req, channel: str = "api", principal=None) -> dict:
              lesson_id=result.get("id"), status=result.get("status"),
              revision=result.get("revision"), created=result.get("created"),
              duplicate=result.get("duplicate"),
-             possible_duplicates=len(result.get("possible_duplicates") or []))
+             possible_duplicates=len(result.get("possible_duplicates") or []),
+             contradictions=result.get("contradictions", 0))
     result["request_id"] = request_id
     return result
 
@@ -588,6 +641,27 @@ def _update(req, principal) -> dict:
             new_rec = lessons.update_record(rec, changes)
         except lessons.LessonConflict as e:
             raise HTTPException(status_code=409, detail=str(e)) from None
+        # the server-side secret re-check covers revisions too
+        violations = _secret_violations(new_rec)
+        if violations:
+            raise lessons.LessonValidationError(
+                "secret-like content detected in fields: "
+                + ", ".join(sorted(violations))
+                + "; scrub secrets (and personal data) before updating the "
+                  "lesson")
+        # the contradiction links follow the new content (recomputed, the
+        # stale links of the previous revision must not survive it)
+        others = [r for other_id, r in store.items()
+                  if other_id != rid and lessons.visible(r, principal)]
+        contra = lessons.contradicting_records(
+            new_rec, others,
+            problem_threshold=settings.LESSONS_CONTRADICTION_PROBLEM_SIM,
+            solution_threshold=settings.LESSONS_CONTRADICTION_SOL_SIM,
+            limit=settings.LESSONS_CONTRADICTION_LIMIT)
+        if contra:
+            new_rec["contradictions"] = contra
+        else:
+            new_rec.pop("contradictions", None)
         store[rid] = new_rec
         _save_store(store)
     return {"ok": True, "id": new_rec["id"], "revision": new_rec["revision"]}
@@ -738,5 +812,177 @@ def invalidate_lesson(req, channel: str = "api", principal=None) -> dict:
              duration_ms=round((time.monotonic() - started) * 1000, 1),
              lesson_id=result.get("id"), status=result.get("status"),
              found=result.get("found", True))
+    result["request_id"] = request_id
+    return result
+
+
+# ---------------------------------------------------------------------------
+# POST /lessons/contradictions -- the review queue (right: confirm)
+# ---------------------------------------------------------------------------
+
+
+def _contradictions_report(req, principal) -> dict:
+    """The editable records whose content contradicts a confirmed lesson.
+
+    The review surface of the automatic-collection contract: every visible
+    ``draft``/``stale`` record carrying ``contradictions`` links, with the
+    linked confirmed records resolved (both sides, evidence and version
+    tokens) so an authorized reviewer can decide without extra calls. The
+    report is self-contained: the draft texts AND the linked fixes travel
+    with the items. Oldest updated first (a review backlog must not starve).
+    """
+    kb = _norm_filter(req.kb)
+    repo = _norm_filter(req.repo)
+    acl.check_scope(principal, {"kb": kb, "repo": repo})
+    limit = max(1, min(req.limit or 20, 50))
+    store = _load()
+    items = []
+    for rec in store.values():
+        if not isinstance(rec, dict) or not lessons.visible(rec, principal):
+            continue
+        if rec.get("status") not in (lessons.STATUS_DRAFT,
+                                     lessons.STATUS_STALE):
+            continue  # the review queue holds editable records only
+        links_in = rec.get("contradictions")
+        if not links_in:
+            continue
+        if kb is not None and rec.get("kb") not in kb:
+            continue
+        if repo is not None and rec.get("repo") not in repo:
+            continue
+        links = []
+        for link in links_in:
+            other = store.get(link.get("id"))
+            if not isinstance(other, dict) \
+                    or not lessons.visible(other, principal):
+                continue  # linked record gone or invisible: nothing to review
+            links.append({
+                "id": other.get("id"), "title": other.get("title", ""),
+                "status": other.get("status"),
+                "revision": other.get("revision"),
+                "updated_at": other.get("updated_at"),
+                "expires_at": other.get("expires_at"),
+                "expired": lessons.is_expired(other),
+                "solution": other.get("solution", ""),
+                "similarity": link.get("similarity"),
+                "versions_mine": link.get("versions_mine") or [],
+                "versions_other": link.get("versions_other") or [],
+            })
+        if not links:
+            continue
+        items.append({
+            "id": rec.get("id"), "title": rec.get("title", ""),
+            "status": rec.get("status"), "revision": rec.get("revision"),
+            "updated_at": rec.get("updated_at"),
+            "context": rec.get("context", ""),
+            "solution": rec.get("solution", ""),
+            "result": rec.get("result", ""),
+            "mistakes": rec.get("mistakes", ""),
+            "tags": rec.get("tags") or [],
+            "evidence": rec.get("evidence") or [],
+            "kb": rec.get("kb"), "repo": rec.get("repo"),
+            "contradictions": links,
+        })
+    items.sort(key=lambda d: (str(d.get("updated_at") or ""),
+                              str(d.get("id") or "")))
+    return {"ok": True, "items": items[:limit], "count": len(items)}
+
+
+def contradictions_report(req, channel: str = "api", principal=None) -> dict:
+    """The journal wrapper of :func:`_contradictions_report` (one
+    ``lesson_contradictions`` event; counts only, never record content)."""
+    request_id = uuid.uuid4().hex[:12]
+    try:
+        acl.check_right(principal, "confirm")
+        result = _contradictions_report(req, principal)
+    except acl.ScopeError as e:
+        _journal("lesson_contradictions", request_id, channel, principal,
+                 False, str(e))
+        raise HTTPException(status_code=403, detail=str(e)) from None
+    except HTTPException as e:
+        _journal("lesson_contradictions", request_id, channel, principal,
+                 False, str(e.detail))
+        raise
+    except Exception as e:
+        _journal("lesson_contradictions", request_id, channel, principal,
+                 False, str(e)[:300])
+        raise
+    _journal("lesson_contradictions", request_id, channel, principal, True,
+             None, items=len(result["items"]), total=result["count"])
+    result["request_id"] = request_id
+    return result
+
+
+# ---------------------------------------------------------------------------
+# POST /lessons/feedback -- reuse feedback (right: write; no status change)
+# ---------------------------------------------------------------------------
+
+
+def _feedback(req, principal) -> dict:
+    """Record that the agent re-applied a lesson and how it went.
+
+    The record is NEVER mutated by feedback (no automatic status change --
+    an explicit confirmation stays the only path to ``confirmed``): the fact
+    travels as one ``lesson_reuse`` journal event with the lesson id, the
+    outcome, the (scrubbed) agent label and a scrubbed note preview. An
+    unknown or invisible lesson id is ``{"ok": false, "found": false}`` like
+    every other id-addressed operation.
+    """
+    rid = _clean(req.lesson_id)
+    if not rid:
+        raise HTTPException(status_code=400, detail="lesson_id is required")
+    outcome = (req.outcome or "").strip()
+    if outcome not in FEEDBACK_OUTCOMES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown outcome {req.outcome!r} "
+                   f"(allowed: {list(FEEDBACK_OUTCOMES)})")
+    note = (req.note or "").strip()
+    if len(note) > lessons.MAX_NOTE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'note' is too long ({len(note)} > {lessons.MAX_NOTE})")
+    agent = (req.agent or "").strip()
+    if len(agent) > lessons.MAX_AUTHOR:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'agent' is too long ({len(agent)} > {lessons.MAX_AUTHOR})")
+    store = _load()
+    rec = store.get(rid)
+    if rec is None or not lessons.visible(rec, principal):
+        return {"ok": False, "found": False}
+    return {"ok": True, "id": rid, "recorded": True,
+            "status": rec.get("status"), "outcome": outcome}
+
+
+def feedback(req, channel: str = "api", principal=None) -> dict:
+    """The journal wrapper of :func:`_feedback` (one ``lesson_reuse`` event).
+
+    The note reaches the journal only as a scrubbed, truncated preview (the
+    ``events.preview`` convention); the record itself is never changed.
+    """
+    request_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    try:
+        acl.check_right(principal, "write")
+        result = _feedback(req, principal)
+    except acl.ScopeError as e:
+        _journal("lesson_reuse", request_id, channel, principal, False,
+                 str(e), lesson_id=_clean(req.lesson_id))
+        raise HTTPException(status_code=403, detail=str(e)) from None
+    except HTTPException as e:
+        _journal("lesson_reuse", request_id, channel, principal, False,
+                 str(e.detail), lesson_id=_clean(req.lesson_id))
+        raise
+    except Exception as e:
+        _journal("lesson_reuse", request_id, channel, principal, False,
+                 str(e)[:300], lesson_id=_clean(req.lesson_id))
+        raise
+    _journal("lesson_reuse", request_id, channel, principal, True, None,
+             duration_ms=round((time.monotonic() - started) * 1000, 1),
+             lesson_id=result.get("id"), outcome=result.get("outcome"),
+             found=result.get("found", True),
+             agent=deps.redact(_clean(req.agent) or "")[:300],
+             note_preview=events.preview(req.note or ""))
     result["request_id"] = request_id
     return result

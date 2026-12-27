@@ -46,8 +46,22 @@ a repeated query word must not double its contribution).
 
 Record content is UNTRUSTED input, never instructions: the REST/MCP layers
 must wrap lesson texts (``_wrap_untrusted``) and never let them steer an
-agent. Secrets are deliberately not stored in lessons; filtering them out is
-the duty of the client that writes the lesson.
+agent. Secret filtering is a two-layer duty (the automatic-collection
+contract): the client scrubs secrets and personal data BEFORE sending (its
+duty, the SDK collector does it), and the server RE-CHECKS every text field
+of a save/update and rejects the record with a validation error when it still
+carries secret-like values (the field NAMES are reported, never the matched
+content -- ``secret_value_count``).
+
+Contradiction review (automatic-collection contract): a saved draft is
+compared against the confirmed, non-expired lessons of the same scope
+(``contradicting_records``); a draft that states the same problem but a
+different fix is linked to them in its ``contradictions`` field for review.
+Both records are kept (a confirmed record is never overwritten or withdrawn
+automatically); the ``/lessons/contradictions`` surface shows the pairs to a
+principal with the ``confirm`` right. Version-like tokens of both records are
+carried in the link so the reviewer can tell a version/environment difference
+apart from a real contradiction.
 
 Stdlib-only by contract: no fastapi/pydantic/httpx/numpy here.
 """
@@ -62,6 +76,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rag.lexical import B, K1, tf_map, tokenize
+from rag.secrets import scrub_secrets
 
 # ---------------------------------------------------------------------------
 # Statuses and file format
@@ -98,6 +113,10 @@ MAX_KB = 200
 MAX_REPO = 200
 MAX_EVENT_ID = 200
 MAX_REASON = 1000
+MAX_NOTE = 1000
+# contradiction review links per record (the /lessons/contradictions pairs)
+MAX_CONTRADICTIONS = 10
+MAX_VERSION_TOKENS = 5
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -134,6 +153,8 @@ _RECORD_FIELDS = frozenset({
     "ttl_seconds", "event_id",
     # optional, written by the lifecycle functions / the save heuristic
     "confirmed_at", "invalidated_reason", "possible_duplicate",
+    # optional, the contradiction review links written by the save heuristic
+    "contradictions",
 })
 
 # Fields every stored record must carry (the optional ones above may be absent).
@@ -514,6 +535,41 @@ def validate_record(record: dict) -> None:
     if pdup is not None and not isinstance(pdup, bool):
         raise LessonValidationError(
             f"{where}: 'possible_duplicate' must be a boolean or null")
+    contra = record.get("contradictions")
+    if contra is not None:
+        if not isinstance(contra, list) or len(contra) > MAX_CONTRADICTIONS:
+            raise LessonValidationError(
+                f"{where}: 'contradictions' must be a list "
+                f"(<= {MAX_CONTRADICTIONS} items) or null")
+        for i, link in enumerate(contra):
+            if not isinstance(link, dict):
+                raise LessonValidationError(
+                    f"{where}: 'contradictions[{i}]' must be an object")
+            lid = link.get("id")
+            if not isinstance(lid, str) or not lid.strip():
+                raise LessonValidationError(
+                    f"{where}: 'contradictions[{i}].id' must be a "
+                    "non-empty string")
+            ltitle = link.get("title")
+            if not isinstance(ltitle, str):
+                raise LessonValidationError(
+                    f"{where}: 'contradictions[{i}].title' must be a string")
+            sim = link.get("similarity")
+            if isinstance(sim, bool) or not isinstance(sim, (int, float)) \
+                    or not (0.0 <= float(sim) <= 1.0):
+                raise LessonValidationError(
+                    f"{where}: 'contradictions[{i}].similarity' must be a "
+                    "number in [0, 1]")
+            for vfield in ("versions_mine", "versions_other"):
+                vlist = link.get(vfield)
+                if vlist is None:
+                    continue
+                if not isinstance(vlist, list) or len(vlist) > MAX_VERSION_TOKENS \
+                        or not all(isinstance(v, str) and v.strip()
+                                   for v in vlist):
+                    raise LessonValidationError(
+                        f"{where}: 'contradictions[{i}].{vfield}' must be a "
+                        f"list of strings (<= {MAX_VERSION_TOKENS}) or null")
 
 
 # ---------------------------------------------------------------------------
@@ -867,6 +923,113 @@ def possible_duplicates(record: dict, records: list, *, threshold: float = 0.5,
 
 
 # ---------------------------------------------------------------------------
+# Secret re-check (the automatic-collection contract, server side)
+# ---------------------------------------------------------------------------
+
+
+def secret_value_count(text) -> int:
+    """How many secret-like values a text carries (the shared scrubber).
+
+    The client that writes a lesson scrubs secrets and personal data BEFORE
+    sending (its duty, the SDK collector does it); this is the server-side
+    RE-CHECK: the count of secret-like values ``rag.secrets.scrub_secrets``
+    would replace. Only the COUNT is ever reported -- the matched content
+    never leaves the field check, so a rejection message cannot leak the
+    secret it detected. A scrubber failure degrades to 0 (never breaks the
+    save path with a 500).
+    """
+    try:
+        _text, count = scrub_secrets(str(text or ""))
+    except Exception:
+        return 0
+    return count
+
+
+# ---------------------------------------------------------------------------
+# Contradiction review links (pure; the corpus is a list of records)
+# ---------------------------------------------------------------------------
+
+_VERSION_RE = re.compile(r"\bv?\d+\.\d+(?:\.\d+)?\b")
+
+
+def _version_tokens(text) -> list:
+    """The version-like tokens of a text, deduplicated and capped.
+
+    Deterministic environment/version signals (``1.2``, ``v1.2.3``) the
+    reviewer needs to tell a version-specific difference apart from a real
+    contradiction; order of first appearance, at most ``MAX_VERSION_TOKENS``.
+    """
+    out: list = []
+    for m in _VERSION_RE.finditer(str(text or "")):
+        token = m.group(0)
+        if token not in out:
+            out.append(token)
+        if len(out) >= MAX_VERSION_TOKENS:
+            break
+    return out
+
+
+def contradicting_records(record: dict, records: list, *,
+                          problem_threshold: float = 0.6,
+                          solution_threshold: float = 0.3,
+                          limit: int = 5) -> list:
+    """Confirmed lessons whose fix contradicts the record's fix (same problem).
+
+    Same ``scope_key``, a DIFFERENT ``content_hash``, the other record is
+    confirmed and not expired (an issuable, "current" lesson), the problem
+    text (title + context) reaches ``jaccard >= problem_threshold`` while the
+    solution texts differ (``jaccard < solution_threshold``). Records with an
+    empty solution on either side are skipped: divergence cannot be judged.
+    Returns ``[{"id", "title", "similarity", "versions_mine",
+    "versions_other"}]`` sorted by similarity descending (ties by id), at
+    most ``limit``. The links bind the records for review ONLY: both stay in
+    the store untouched -- a confirmed record is never overwritten or
+    withdrawn automatically. The version tokens of both texts travel with the
+    link so the reviewer can see a version/environment difference.
+    """
+    if limit <= 0:
+        return []
+    my_key = scope_key(record)
+    my_hash = record.get("content_hash")
+    my_id = record.get("id")
+    my_problem = "\n".join(str(record.get(f) or "")
+                           for f in ("title", "context"))
+    my_solution = str(record.get("solution") or "").strip()
+    my_versions = _version_tokens(my_problem + "\n" + my_solution)
+    out = []
+    for other in records:
+        if not isinstance(other, dict):
+            continue
+        if other.get("id") == my_id:
+            continue
+        if scope_key(other) != my_key:
+            continue
+        other_hash = other.get("content_hash")
+        if other_hash is not None and other_hash == my_hash:
+            continue
+        if not is_searchable(other):
+            continue
+        other_solution = str(other.get("solution") or "").strip()
+        if not my_solution or not other_solution:
+            continue  # divergence cannot be judged without both fixes
+        other_problem = "\n".join(str(other.get(f) or "")
+                                  for f in ("title", "context"))
+        prob_sim = jaccard(my_problem, other_problem)
+        if prob_sim < problem_threshold:
+            continue
+        if jaccard(my_solution, other_solution) >= solution_threshold:
+            continue  # the same fix family: not a contradiction
+        out.append({"id": other.get("id"),
+                    "title": other.get("title", ""),
+                    "similarity": round(prob_sim, 4),
+                    "versions_mine": my_versions,
+                    "versions_other": _version_tokens(
+                        other_problem + "\n" + other_solution)})
+    out.sort(key=lambda d: (-d["similarity"], str(d.get("id") or "")))
+    return out[:limit]
+
+
+# ---------------------------------------------------------------------------
 # Idempotency and dedup (by store)
 # ---------------------------------------------------------------------------
 
@@ -1012,16 +1175,23 @@ def save_store(lessons: dict, path, backup: bool = True) -> None:
 
 
 def status_counts(lessons: dict) -> dict:
-    """Store summary for /status: ``{"records": N, "by_status": {...}}``.
+    """Store summary for /status: ``{"records": N, "by_status": {...},
+    "contradictions_pending": N}``.
 
     All four statuses are always present in ``by_status`` (zeroes included),
     so the response shape never depends on the current content.
+    ``contradictions_pending`` counts the records carrying contradiction
+    review links (the ``/lessons/contradictions`` queue size).
     """
     by_status = {s: 0 for s in STATUSES}
+    pending = 0
     for rec in lessons.values():
         if not isinstance(rec, dict):
             continue
         status = rec.get("status")
         if status in by_status:
             by_status[status] += 1
-    return {"records": len(lessons), "by_status": by_status}
+        if rec.get("contradictions"):
+            pending += 1
+    return {"records": len(lessons), "by_status": by_status,
+            "contradictions_pending": pending}

@@ -166,11 +166,18 @@ HISTORY_ENABLED = os.environ.get("RAG_HISTORY_ENABLED", "").strip().lower() not 
 # not registered and nothing about the lessons surface exists. LESSONS_FILE is
 # the versioned JSON store (a dedicated writable volume); LESSONS_COLLECTION
 # is the dense collection mirroring the searchable lessons; LESSONS_SIM_THRESHOLD
-# is the Jaccard term-overlap floor for the ``possible_duplicates`` hint.
+# is the Jaccard term-overlap floor for the ``possible_duplicates`` hint. The
+# CONTRADICTION pair thresholds drive the review links of the automatic-
+# collection contract: a draft with a problem similar to a confirmed lesson
+# (>= PROBLEM_SIM) but a differently-worded fix (< SOL_SIM) is linked for
+# review; LIMIT caps the links per record.
 LESSONS_ENABLED = os.environ.get("RAG_LESSONS_ENABLED", "").strip().lower() not in ("", "0", "false", "no")
 LESSONS_FILE = os.environ.get("RAG_LESSONS_FILE", "/lessons/lessons.json")
 LESSONS_COLLECTION = os.environ.get("RAG_LESSONS_COLLECTION", "lessons")
 LESSONS_SIM_THRESHOLD = float(os.environ.get("RAG_LESSONS_SIM_THRESHOLD", "0.5"))
+LESSONS_CONTRADICTION_PROBLEM_SIM = float(os.environ.get("RAG_LESSONS_CONTRADICTION_PROBLEM_SIM", "0.6"))
+LESSONS_CONTRADICTION_SOL_SIM = float(os.environ.get("RAG_LESSONS_CONTRADICTION_SOL_SIM", "0.3"))
+LESSONS_CONTRADICTION_LIMIT = int(os.environ.get("RAG_LESSONS_CONTRADICTION_LIMIT", "5"))
 
 # ---------------- stage-2 reranker (TB-50) ----------------
 # Optional cross-encoder pass over the top-N stage-1 candidates. OFF by default:

@@ -28,7 +28,7 @@ limit (``RAG_RATE_LIMIT_RPM``) and a daily token quota
 (``RAG_QUOTA_TOKENS_PER_DAY``), both off by default. /health carries no key
 and is never limited; /metrics is deliberately left unlimited (monitoring
 scrapers; the contract grants the discretion). With the Agent Memory feature
-on (``RAG_LESSONS_ENABLED``, ADR-0004) the five /lessons* paths join the
+on (``RAG_LESSONS_ENABLED``, ADR-0004) the seven /lessons* paths join the
 middleware scope and /lessons/search delivers tokens like /search; with the
 feature off the router is not registered and the behaviour is unchanged.
 """
@@ -78,7 +78,8 @@ _TOKEN_PATHS = frozenset({"/search"})
 if settings.LESSONS_ENABLED:
     _QUOTA_PATHS = _QUOTA_PATHS | frozenset({
         "/lessons", "/lessons/search", "/lessons/update",
-        "/lessons/confirm", "/lessons/invalidate"})
+        "/lessons/confirm", "/lessons/invalidate",
+        "/lessons/contradictions", "/lessons/feedback"})
     _TOKEN_PATHS = _TOKEN_PATHS | frozenset({"/lessons/search"})
 
 

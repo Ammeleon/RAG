@@ -24,6 +24,7 @@ from rag.lessons import (
     bm25_rank,
     confirm_record,
     content_hash,
+    contradicting_records,
     find_by_event,
     find_duplicate,
     invalidate_record,
@@ -36,6 +37,7 @@ from rag.lessons import (
     possible_duplicates,
     save_store,
     scope_key,
+    secret_value_count,
     status_counts,
     update_record,
     validate_record,
@@ -720,6 +722,7 @@ def test_status_counts_all_statuses_present():
     assert counts == {
         "records": 4,
         "by_status": {"draft": 1, "confirmed": 1, "stale": 1, "revoked": 1},
+        "contradictions_pending": 0,
     }
     assert list(counts["by_status"]) == list(STATUSES)
 
@@ -728,7 +731,8 @@ def test_status_counts_empty_store():
     counts = status_counts({})
     assert counts == {"records": 0,
                       "by_status": {"draft": 0, "confirmed": 0,
-                                    "stale": 0, "revoked": 0}}
+                                    "stale": 0, "revoked": 0},
+                      "contradictions_pending": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -769,3 +773,75 @@ def test_validate_record_meta_errors():
     validate_record(confirm_record(rec, now=LATER))
     validate_record(invalidate_record(rec, reason="why", now=LATER))
     validate_record(dict(rec, possible_duplicate=True))
+
+
+# ---------------------------------------------------------------------------
+# 12. secret re-check and contradiction review links (iteration 2)
+# ---------------------------------------------------------------------------
+
+
+def test_secret_value_count_detects_and_ignores():
+    assert secret_value_count("plain lesson text about a stale lock") == 0
+    assert secret_value_count("rotate ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8") >= 1
+    assert secret_value_count(None) == 0
+    assert secret_value_count("") == 0
+
+
+def test_contradicting_records_links_same_problem_different_fix():
+    confirmed = confirm_record(make(title="Fix cache eviction",
+                                    context="redis evicts keys too early",
+                                    solution="tune maxmemory-policy to allkeys-lru"),
+                               now=LATER)
+    draft = make(title="Fix cache eviction",
+                 context="redis evicts keys too early",
+                 solution="switch the eviction to a volatile-lru replica")
+    links = contradicting_records(draft, [confirmed, draft])
+    assert len(links) == 1
+    assert links[0]["id"] == confirmed["id"]
+    assert 0.0 <= links[0]["similarity"] <= 1.0
+
+
+def test_contradicting_records_skips_unrelated_and_unjudgeable():
+    confirmed = confirm_record(make(title="Fix cache eviction",
+                                    context="redis evicts keys too early",
+                                    solution="tune maxmemory-policy"),
+                               now=LATER)
+    # different problem: no link
+    other_problem = make(title="Repair the indexer graph",
+                         context="graph file corrupted after a crash",
+                         solution="rebuild graph.json from scratch")
+    assert contradicting_records(other_problem, [confirmed]) == []
+    # empty solution on either side: divergence cannot be judged (a hand
+    # built record -- the factory never produces an empty solution)
+    no_sol = dict(make(title="Fix cache eviction",
+                       context="redis evicts keys too early",
+                       solution="tune maxmemory-policy to allkeys-lru"),
+                  solution="")
+    assert contradicting_records(no_sol, [confirmed]) == []
+    # a draft candidate is not "current": only confirmed records are compared
+    draft_other = make(title="Fix cache eviction",
+                       context="redis evicts keys too early",
+                       solution="a different draft fix")
+    assert contradicting_records(draft_other, [draft_other]) == []
+
+
+def test_contradictions_field_validation():
+    rec = make()
+    rec["contradictions"] = [{"id": "x" * 32, "title": "t",
+                              "similarity": 0.7}]
+    validate_record(rec)
+    for bad in (
+        "not-a-list",
+        [{"id": "", "title": "t", "similarity": 0.5}],
+        [{"id": "x", "title": "t", "similarity": 1.5}],
+        [{"id": "x", "title": 5, "similarity": 0.5}],
+        [{"id": "x", "title": "t", "similarity": 0.5,
+          "versions_mine": "1.0"}],
+    ):
+        broken = dict(rec, contradictions=bad)
+        with pytest.raises(LessonValidationError):
+            validate_record(broken)
+    # the field is optional: a record without it validates (old files load)
+    rec2 = make()
+    assert "contradictions" not in rec2
+    validate_record(rec2)

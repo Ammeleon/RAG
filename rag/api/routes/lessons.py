@@ -1,10 +1,13 @@
 """POST /lessons* -- the Agent Memory REST surface (ADR-0004).
 
-Five additive, POST-only endpoints behind the ``x-api-key`` header: save
+Seven additive, POST-only endpoints behind the ``x-api-key`` header: save
 (``/lessons``), search (``/lessons/search``), a new revision
-(``/lessons/update``), the explicit confirmation (``/lessons/confirm``) and
-the withdrawal (``/lessons/invalidate``). The request channel rides on
-``X-RAG-Channel`` with the same normalization as the search route.
+(``/lessons/update``), the explicit confirmation (``/lessons/confirm``), the
+withdrawal (``/lessons/invalidate``), the contradiction review queue
+(``/lessons/contradictions``, right ``confirm``) and the reuse feedback
+(``/lessons/feedback``, right ``write``, the record itself never changes).
+The request channel rides on ``X-RAG-Channel`` with the same normalization as
+the search route.
 
 The request models carry the ADR-0004 field contract; the CONTENT limits
 (lengths, list sizes, confidence range, TTL) are validated by the core
@@ -89,6 +92,32 @@ class InvalidateLessonRequest(BaseModel):
     reason: str = ""
 
 
+class ContradictionsReportRequest(BaseModel):
+    """``POST /lessons/contradictions`` -- the review queue (right: confirm).
+
+    Optional kb/repo narrowing (the same shape as the search filters) and a
+    page size (1..50, default 20); the queue itself holds every visible
+    editable record carrying contradiction links.
+    """
+
+    kb: str | list[str] | None = None
+    repo: str | list[str] | None = None
+    limit: int = 20
+
+
+class FeedbackRequest(BaseModel):
+    """``POST /lessons/feedback`` -- reuse feedback (right: write).
+
+    ``outcome`` is one of ``helpful`` / ``not_helpful`` / ``neutral`` (the
+    service validates); the lesson record is NEVER changed by a report.
+    """
+
+    lesson_id: str
+    outcome: str
+    note: str = ""
+    agent: str = ""
+
+
 def _channel(request: Request) -> str:
     """The request channel label (the search route's normalization)."""
     return (request.headers.get("x-rag-channel") or "api").strip().lower()[:16] or "api"
@@ -127,3 +156,18 @@ def invalidate_lesson(request: Request, req: InvalidateLessonRequest):
     principal = check_key(request)
     return lessons_svc.invalidate_lesson(req, channel=_channel(request),
                                          principal=principal)
+
+
+@router.post("/lessons/contradictions")
+def contradictions_report(request: Request,
+                          req: ContradictionsReportRequest):
+    principal = check_key(request)
+    return lessons_svc.contradictions_report(req, channel=_channel(request),
+                                             principal=principal)
+
+
+@router.post("/lessons/feedback")
+def lesson_feedback(request: Request, req: FeedbackRequest):
+    principal = check_key(request)
+    return lessons_svc.feedback(req, channel=_channel(request),
+                                principal=principal)

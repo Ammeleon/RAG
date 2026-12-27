@@ -886,6 +886,7 @@ def test_status_has_the_lessons_section(app_env, monkeypatch):
         "enabled": True,
         "records": 2,
         "by_status": {"draft": 1, "confirmed": 1, "stale": 0, "revoked": 0},
+        "contradictions_pending": 0,
     }
 
 
@@ -985,7 +986,296 @@ def test_feature_off_endpoints_are_absent(reload_app):
                           ("/lessons/search", {"query": "x"}),
                           ("/lessons/update", {"id": "x", "title": "y"}),
                           ("/lessons/confirm", {"id": "x"}),
-                          ("/lessons/invalidate", {"id": "x"})):
+                          ("/lessons/invalidate", {"id": "x"}),
+                          ("/lessons/contradictions", {}),
+                          ("/lessons/feedback", {"lesson_id": "x",
+                                                 "outcome": "helpful"})):
         assert client.post(path, json=payload, headers=HEADERS).status_code \
             == 404, path
     assert not any(p.startswith("/lessons") for p in main._QUOTA_PATHS)
+
+
+# =============================================================================
+# The automatic-collection contract, server side: the secret re-check, the
+# contradiction review links and the reuse feedback (ADR-0004, iteration 2)
+# =============================================================================
+
+# A value in the shared scrubber's SECRET_FORMAT_RE shape (ghp_ + 20 alnum).
+SECRET_TOKEN = "ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
+WRITEONLY_KEY = "write-only-key-do-not-use"
+CONFIRM_KEY = "confirm-review-key-do-not"
+
+
+# ---------------- the server-side secret re-check -------------------------------
+
+def test_save_rejects_secret_content(app_env):
+    client = _client(app_env)
+    r = client.post("/lessons", json={
+        "title": "Token leaked into the fix",
+        "context": "the fix text carried a live token",
+        "solution": f"rotate the key {SECRET_TOKEN} and retry the sync"},
+        headers=HEADERS)
+    assert r.status_code == 400
+    detail = r.json()["detail"]
+    assert "secret-like content" in detail
+    assert "solution" in detail
+    assert "ghp_a1b2" not in detail  # the error never carries the secret
+    assert lessons.load_store(str(app_env.lessons_file)) == {}
+    # the journal error event carries the field names only
+    assert "ghp_a1b2" not in json.dumps(_journal(app_env))
+
+
+def test_save_rejects_secret_in_tags_and_evidence(app_env):
+    client = _client(app_env)
+    r = client.post("/lessons", json={
+        "title": "Token in a tag", "context": "tag check",
+        "solution": "clean solution text", "tags": [SECRET_TOKEN]},
+        headers=HEADERS)
+    assert r.status_code == 400
+    assert "tags[]" in r.json()["detail"]
+    r = client.post("/lessons", json={
+        "title": "Token in evidence", "context": "evidence check",
+        "solution": "clean solution text",
+        "evidence": [f"https://ci.example.com/run?token={SECRET_TOKEN}"]},
+        headers=HEADERS)
+    assert r.status_code == 400
+    assert "evidence[]" in r.json()["detail"]
+    assert lessons.load_store(str(app_env.lessons_file)) == {}
+
+
+def test_update_rejects_secret_content(app_env):
+    client = _client(app_env)
+    body = _save(client, title="Clean lesson", context="clean context",
+                 solution="clean solution")
+    r = client.post("/lessons/update",
+                    json={"id": body["id"], "solution": SECRET_TOKEN},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "secret-like content" in r.json()["detail"]
+    # the record is untouched by the rejected revision
+    rec = lessons.load_store(str(app_env.lessons_file))[body["id"]]
+    assert rec["revision"] == 1
+    assert rec["solution"] == "clean solution"
+
+
+def test_clean_save_carries_the_new_response_field(app_env):
+    body = _save(_client(app_env), title="Clean shape", context="shape ctx",
+                 solution="shape solution")
+    assert body["contradictions"] == 0
+    assert body["possible_duplicates"] == []
+
+
+# ---------------- contradiction review links ------------------------------------
+
+def _contradiction_pair(client):
+    """A confirmed lesson and a draft: the same problem, a different fix.
+
+    Returns the two record IDS (the save helper returns the whole response).
+    """
+    aid = _confirmed(client, title="Fix stale lock by removing it",
+                     context="indexer sync fails with a stale lock error",
+                     solution="remove the stale lock file and retry the sync")
+    bid = _save(client, title="Fix stale lock by removing it",
+                context="indexer sync fails with a stale lock error",
+                solution="switch the indexer to a shallow clone and fetch")
+    return aid, bid["id"]
+
+
+def test_save_links_contradiction_with_confirmed(app_env):
+    client = _client(app_env)
+    aid, bid = _contradiction_pair(client)
+    # the pair above exercised the save path; assert the links
+    store = lessons.load_store(str(app_env.lessons_file))
+    assert store[aid]["status"] == "confirmed"
+    assert "contradictions" not in store[aid]  # the confirmed side stays clean
+    links = store[bid]["contradictions"]
+    assert len(links) == 1
+    assert links[0]["id"] == aid
+    assert 0.0 <= links[0]["similarity"] <= 1.0
+
+
+def test_save_response_reports_the_contradiction_count(app_env):
+    client = _client(app_env)
+    _confirmed(client, title="Fix stale lock by removing it",
+               context="indexer sync fails with a stale lock error",
+               solution="remove the stale lock file and retry the sync")
+    body = _save(client, title="Fix stale lock by removing it",
+                 context="indexer sync fails with a stale lock error",
+                 solution="switch the indexer to a shallow clone and fetch")
+    assert body["contradictions"] == 1
+
+
+def test_same_fix_family_is_not_a_contradiction(app_env):
+    client = _client(app_env)
+    _confirmed(client, title="Fix stale lock",
+               context="stale lock error in the indexer sync",
+               solution="remove the stale lock and retry")
+    body = _save(client, title="Fix stale lock",
+                 context="stale lock error in the indexer sync",
+                 solution="remove the stale lock file then retry")
+    assert body["contradictions"] == 0  # similar fixes: no review link
+
+
+def test_contradiction_link_carries_version_tokens(app_env):
+    client = _client(app_env)
+    aid = _confirmed(client, title="Fix flaky retry test on v1.2",
+                     context="retry test flaky on v1.2",
+                     solution="pin the retry timeout value")
+    bid = _save(client, title="Fix flaky retry test on v2.0",
+                context="retry test flaky on v2.0",
+                solution="disable flaky test inside CI config")["id"]
+    store = lessons.load_store(str(app_env.lessons_file))
+    link = store[bid]["contradictions"][0]
+    assert link["id"] == aid
+    assert link["versions_mine"] == ["v2.0"]
+    assert link["versions_other"] == ["v1.2"]
+
+
+def test_update_recomputes_contradiction_links(app_env):
+    client = _client(app_env)
+    aid, bid = _contradiction_pair(client)
+    r = client.post("/lessons/update",
+                    json={"id": bid,
+                          "solution": "remove the stale lock file and retry "
+                                      "the sync (verified on the volume)"},
+                    headers=HEADERS)
+    assert r.status_code == 200, r.text
+    store = lessons.load_store(str(app_env.lessons_file))
+    assert "contradictions" not in store[bid]  # the links followed the content
+
+
+def test_contradictions_report_shape_and_right(app_env, monkeypatch,
+                                               tmp_path):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "writer", "key": WRITEONLY_KEY, "rights": ["read", "write"]},
+    ])
+    client = _client(app_env)
+    aid, bid = _contradiction_pair(client)
+    # a write-only key is not the authorized reviewer
+    r = client.post("/lessons/contradictions", json={},
+                    headers=_headers(WRITEONLY_KEY))
+    assert r.status_code == 403
+    # the full-access key reviews the queue
+    r = client.post("/lessons/contradictions", json={}, headers=HEADERS)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["count"] == 1
+    item = body["items"][0]
+    assert item["id"] == bid
+    assert item["status"] == "draft"
+    assert item["context"] and item["solution"]  # self-contained review
+    link = item["contradictions"][0]
+    assert link["id"] == aid
+    assert link["status"] == "confirmed"
+    assert link["solution"]  # the confirmed fix travels with the link
+    assert link["expired"] is False
+    assert "similarity" in link
+
+
+def test_contradictions_report_respects_visibility(app_env, monkeypatch,
+                                                   tmp_path):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"],
+         "rights": ["read", "write", "confirm"]},
+    ])
+    client = _client(app_env)
+    # a contradiction pair in another tenant (the legacy key writes it)
+    aid = _confirmed(client, title="Foreign fix", context="foreign problem",
+                     solution="drop the foreign cache and rebuild it",
+                     kb="team-b")
+    _save(client, title="Foreign fix", context="foreign problem",
+          solution="replace the foreign queue with a durable log",
+          kb="team-b")
+    r = client.post("/lessons/contradictions", json={},
+                    headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 200
+    assert r.json()["count"] == 0  # team-b records are invisible to team-a
+    body = client.post("/lessons/contradictions", json={},
+                       headers=HEADERS).json()
+    assert body["count"] == 1
+
+
+def test_status_counts_contradictions_pending(app_env, monkeypatch):
+    client = _client(app_env)
+    _contradiction_pair(client)
+    _stub_status(monkeypatch)
+    body = client.post("/status", headers=HEADERS).json()
+    assert body["lessons"]["contradictions_pending"] == 1
+
+
+# ---------------- the reuse feedback (right: write, no mutation) ---------------
+
+def test_feedback_records_without_mutating(app_env):
+    client = _client(app_env)
+    rid = _confirmed(client, title="Feedback target", context="fb context",
+                     solution="fb solution")
+    before = lessons.load_store(str(app_env.lessons_file))[rid]
+    r = client.post("/lessons/feedback", json={
+        "lesson_id": rid, "outcome": "helpful",
+        "note": "reapplied on a similar sync failure", "agent": "agent-7"},
+        headers=HEADERS)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True and body["recorded"] is True
+    assert body["outcome"] == "helpful"
+    # the record is NEVER changed by feedback (no automatic status change)
+    after = lessons.load_store(str(app_env.lessons_file))[rid]
+    assert after == before
+    reuse = next(e for e in _journal(app_env)
+                 if e.get("type") == "lesson_reuse")
+    assert reuse["ok"] is True
+    assert reuse["lesson_id"] == rid
+    assert reuse["outcome"] == "helpful"
+    assert reuse["agent"] == "agent-7"
+
+
+def test_feedback_note_is_scrubbed_in_the_journal(app_env):
+    client = _client(app_env)
+    rid = _save(client, title="Scrub feedback", context="scrub ctx",
+                solution="scrub solution")["id"]
+    r = client.post("/lessons/feedback", json={
+        "lesson_id": rid, "outcome": "not_helpful",
+        "note": f"the fix referenced {SECRET_TOKEN} in the note"},
+        headers=HEADERS)
+    assert r.status_code == 200
+    dumped = json.dumps(_journal(app_env))
+    assert "ghp_a1b2" not in dumped  # the note preview is scrubbed
+
+
+def test_feedback_validation_and_rights(app_env, monkeypatch, tmp_path):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "reader", "key": READER_KEY, "rights": ["read"]},
+    ])
+    client = _client(app_env)
+    rid = _save(client, title="Feedback rights", context="rights ctx",
+                solution="rights solution")["id"]
+    # a read-only key cannot report
+    r = client.post("/lessons/feedback",
+                    json={"lesson_id": rid, "outcome": "helpful"},
+                    headers=_headers(READER_KEY))
+    assert r.status_code == 403
+    # unknown outcome is a 400
+    r = client.post("/lessons/feedback",
+                    json={"lesson_id": rid, "outcome": "great"},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "helpful" in r.json()["detail"]
+    # unknown or invisible id: the standard not-found answer
+    r = client.post("/lessons/feedback",
+                    json={"lesson_id": "no-such-lesson",
+                          "outcome": "helpful"},
+                    headers=HEADERS)
+    body = r.json()
+    assert body == {"ok": False, "found": False,
+                    "request_id": body["request_id"]}
+    # oversize note and agent are 400
+    r = client.post("/lessons/feedback",
+                    json={"lesson_id": rid, "outcome": "neutral",
+                          "note": "x" * (lessons.MAX_NOTE + 1)},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    r = client.post("/lessons/feedback",
+                    json={"lesson_id": rid, "outcome": "neutral",
+                          "agent": "a" * (lessons.MAX_AUTHOR + 1)},
+                    headers=HEADERS)
+    assert r.status_code == 400
