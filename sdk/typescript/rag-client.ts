@@ -13,10 +13,10 @@
  * The client is a thin wrapper over the REST contract: POST /search,
  * POST /status, GET /health, GET /metrics, GET /metrics/prometheus, and the
  * agent-memory surface (POST /lessons, /lessons/search, /lessons/update,
- * /lessons/confirm, /lessons/invalidate -- enabled on the server with
- * RAG_LESSONS_ENABLED). Every request carries the x-api-key header and the
- * X-RAG-Channel marker (runs in Node 18+, Deno, Bun and modern browsers
- * with fetch).
+ * /lessons/confirm, /lessons/invalidate, /lessons/feedback -- enabled on the
+ * server with RAG_LESSONS_ENABLED). Every request carries the x-api-key
+ * header and the X-RAG-Channel marker (runs in Node 18+, Deno, Bun and
+ * modern browsers with fetch).
  */
 
 export interface ProviderSource {
@@ -215,6 +215,25 @@ export interface LessonMutationResponse {
   request_id?: string;
 }
 
+/** The reuse outcomes accepted by POST /lessons/feedback. */
+export type LessonFeedbackOutcome = "helpful" | "not_helpful" | "neutral";
+
+/** The answer of POST /lessons/feedback (the record itself never changes). */
+export interface LessonFeedbackResponse {
+  ok: boolean;
+  /** False for an unknown or invisible lesson id (never a 404). */
+  found?: boolean;
+  id?: string;
+  /** True when the reuse fact was journaled. */
+  recorded?: boolean;
+  /** Echo of the reported outcome. */
+  outcome?: string;
+  /** Current status of the record (feedback never changes it). */
+  status?: string;
+  /** Always present: links the answer to the server log. */
+  request_id?: string;
+}
+
 export class RagError extends Error {
   constructor(
     public readonly status: number,
@@ -403,5 +422,23 @@ export class RagClient {
   /** POST /lessons/confirm: the explicit confirmation step. */
   confirmLesson(id: string): Promise<LessonMutationResponse> {
     return this.request<LessonMutationResponse>("POST", "/lessons/confirm", { id });
+  }
+
+  /**
+   * POST /lessons/feedback: report how re-applying a lesson went.
+   *
+   * The record itself is never changed by feedback (the server journals it
+   * as an audit fact); ``outcome`` is one of ``helpful``, ``not_helpful``
+   * or ``neutral``.
+   */
+  reportLessonFeedback(
+    lessonId: string,
+    outcome: LessonFeedbackOutcome,
+    opts?: { note?: string; agent?: string },
+  ): Promise<LessonFeedbackResponse> {
+    const body: Record<string, unknown> = { lesson_id: lessonId, outcome };
+    if (opts?.note !== undefined) body.note = opts.note;
+    if (opts?.agent !== undefined) body.agent = opts.agent;
+    return this.request<LessonFeedbackResponse>("POST", "/lessons/feedback", body);
   }
 }

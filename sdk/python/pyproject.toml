@@ -11,4 +11,4 @@ requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
 
 [tool.setuptools]
-py-modules = ["rag_client"]
+py-modules = ["rag_client", "rag_lessons_collector"]

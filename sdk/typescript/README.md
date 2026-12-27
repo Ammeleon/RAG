@@ -89,10 +89,23 @@ for (const lesson of found.results) {
 await client.updateLesson(saved.id, { solution: "..." });
 await client.confirmLesson(saved.id);
 await client.invalidateLesson(saved.id, { status: "stale", reason: "устарело" });
+
+// результат повторного использования урока: статус урока НЕ меняется,
+// сервер журналирует факт как аудиторский (helpful / not_helpful / neutral)
+await client.reportLessonFeedback(saved.id, "helpful", {
+  note: "применили при похожем инциденте, помогло",
+  agent: "ops-agent",
+});
 ```
 
 Тексты уроков — недоверенный ввод: RAG не проверяет и не выполняет их;
 секреты в уроки писать нельзя (это обязанность клиента-автора).
+
+Честное примечание про автосбор: автоматический сбор опыта (коллектор
+событий с очередью и повторной доставкой) реализован в Python SDK —
+`sdk/python/rag_lessons_collector.py`. Схема событий v1 задокументирована в
+его docstring; TS-клиенты могут реализовать ту же схему на своей стороне.
+Серверная повторная проверка секретов действует для всех клиентов.
 
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.
 

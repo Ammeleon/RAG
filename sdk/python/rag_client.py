@@ -11,9 +11,9 @@ Usage:
 The client is a thin typed wrapper over the REST contract: POST /search,
 POST /status, GET /health, GET /metrics, GET /metrics/prometheus, and the
 agent-memory surface (POST /lessons, /lessons/search, /lessons/update,
-/lessons/confirm, /lessons/invalidate -- enabled on the server with
-RAG_LESSONS_ENABLED). All requests carry the x-api-key header and the
-X-RAG-Channel marker so the panel can tell where a query came from.
+/lessons/confirm, /lessons/invalidate, /lessons/feedback -- enabled on the
+server with RAG_LESSONS_ENABLED). All requests carry the x-api-key header and
+the X-RAG-Channel marker so the panel can tell where a query came from.
 """
 from __future__ import annotations
 
@@ -291,3 +291,19 @@ class RagClient:
         record becomes searchable (RAG never confirms on its own).
         """
         return self._request("POST", "/lessons/confirm", {"id": id})
+
+    def report_lesson_feedback(self, lesson_id: str, outcome: str, *,
+                               note: str | None = None,
+                               agent: str | None = None) -> dict:
+        """POST /lessons/feedback: report how re-applying a lesson went.
+
+        The record itself is never changed by feedback (the server journals it
+        as an audit fact); ``outcome`` is one of ``helpful``, ``not_helpful``
+        or ``neutral``. Optional fields ride along only when set.
+        """
+        body: dict[str, Any] = {"lesson_id": lesson_id, "outcome": outcome}
+        if note is not None:
+            body["note"] = note
+        if agent is not None:
+            body["agent"] = agent
+        return self._request("POST", "/lessons/feedback", body)
