@@ -28,13 +28,22 @@ network call happens, exit 0, stdout stays empty unless ``--json``).
 can never change the outcome of the agent's task. Event field values, the
 API key and the queue file content are never printed; the status line
 carries only counters, safe collector reason strings and the saved lesson
-ids.
+ids. After a successful delivery the bridge may raise the decision popup
+(``rag_lessons_popup.py``: a native window to publish / revoke / keep the
+draft with an optional access scope; the button click calls the MCP tools
+directly and IS the owner's explicit consent). The popup is best effort:
+a headless machine, a missing tkinter or a failed spawn never changes the
+exit code, and the agent-side chat reminder stays the reliable channel.
 
 Environment:
     RAG_LESSONS_COLLECTOR_ENABLED  opt-in flag (truthy: 1/true/yes/on)
     RAG_LESSONS_QUEUE              persistent queue file (default
                                    ~/.rag/lessons-queue.json; --no-queue
                                    switches to memory-only)
+    RAG_LESSONS_POPUP              decision popup after a delivery: on by
+                                   default when a display is available;
+                                   false/0/no/off disables it (--no-popup
+                                   does the same)
     RAG_MCP_URL                    MCP streamable-HTTP endpoint (default
                                    http://127.0.0.1:8081/mcp)
     RAG_API_URL                    REST API base URL (default
@@ -103,6 +112,8 @@ def _build_parser() -> argparse.ArgumentParser:
                              "default ~/.rag/lessons-queue.json)")
     parser.add_argument("--no-queue", action="store_true", dest="no_queue",
                         help="memory-only queue (no file is written)")
+    parser.add_argument("--no-popup", action="store_true", dest="no_popup",
+                        help="skip the decision popup after a delivery")
     parser.add_argument("--enabled", action="store_true", default=None,
                         dest="enabled",
                         help="force collection on (default: the environment "
@@ -166,14 +177,20 @@ class _IdCapturingClient:
     delegated to the wrapped client unchanged.
     """
 
-    def __init__(self, client, lesson_ids):
+    def __init__(self, client, lesson_ids, records=None):
         self._client = client
         self._lesson_ids = lesson_ids
+        # the delivered drafts (id + content) for the decision popup
+        self._records = [] if records is None else records
 
     def save_lesson(self, **kwargs):
         response = self._client.save_lesson(**kwargs)
         if isinstance(response, dict) and response.get("id"):
             self._lesson_ids.append(str(response["id"]))
+            record = dict(kwargs)
+            record.pop("event_id", None)  # the popup re-save is a new record
+            record["id"] = str(response["id"])
+            self._records.append(record)
         return response
 
     def __getattr__(self, name):
@@ -246,6 +263,43 @@ def _collect_events(args):
     return events, reasons
 
 
+# --- the decision popup ------------------------------------------------------------------
+
+def _popup_enabled(args) -> bool:
+    """``--no-popup`` and ``RAG_LESSONS_POPUP=false/0/no/off`` switch off."""
+    if getattr(args, "no_popup", False):
+        return False
+    raw = (os.environ.get("RAG_LESSONS_POPUP") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _maybe_popup(args, records) -> None:
+    """Spawn the decision popup for the delivered drafts (best effort).
+
+    Never raises: the popup is a side channel -- a headless machine, a
+    missing tkinter or a failed spawn leave the bridge contract untouched.
+    The data file carries the draft content; when the child never starts
+    the bridge removes it so the content does not linger on disk.
+    """
+    if not records or not _popup_enabled(args):
+        return
+    try:
+        from rag_lessons_popup import (gui_available, spawn_popup,
+                                       write_data_file)
+        if not gui_available():
+            return
+        mcp_url = args.mcp_url or os.environ.get("RAG_MCP_URL") or None
+        for record in records:
+            data_path = write_data_file(record, mcp_url=mcp_url)
+            if spawn_popup(data_path) is None:
+                try:
+                    os.remove(data_path)
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001 - best effort by contract
+        pass
+
+
 # --- the run -------------------------------------------------------------------------
 
 def _run(args, quiet) -> int:
@@ -261,9 +315,10 @@ def _run(args, quiet) -> int:
 
     events, reasons = _collect_events(args)
     lesson_ids = []
+    lesson_records = []
     client = build_client(args)
     collector = LessonCollector(
-        _IdCapturingClient(client, lesson_ids),
+        _IdCapturingClient(client, lesson_ids, lesson_records),
         kb=args.kb, repo=args.repo, author=args.author, source=args.source,
         enabled=True, queue_path=_resolve_queue(args))
     before = collector.stats()  # counters restored from the queue file
@@ -295,6 +350,7 @@ def _run(args, quiet) -> int:
     }
     if not quiet:
         print(json.dumps(status, ensure_ascii=False))
+    _maybe_popup(args, lesson_records)
     return 0
 
 

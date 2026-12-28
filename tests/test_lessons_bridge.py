@@ -81,6 +81,10 @@ def _setup(monkeypatch, tmp_path, client, zero_backoff=True):
     for name in ("RAG_LESSONS_COLLECTOR_ENABLED", "RAG_LESSONS_QUEUE",
                  "RAG_API_KEY", "RAG_MCP_URL", "RAG_API_URL"):
         monkeypatch.delenv(name, raising=False)
+    # the decision popup must never spawn during bridge tests (it would open
+    # a real window on the machine running the suite); the popup itself is
+    # covered by tests/test_lessons_popup.py
+    monkeypatch.setenv("RAG_LESSONS_POPUP", "false")
     return str(tmp_path / "queue.json")
 
 
