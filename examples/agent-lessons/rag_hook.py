@@ -83,8 +83,8 @@ _DEFAULT_TIMEOUT = 20.0
 _TIMEOUT_SLACK = 5.0             # subprocess budget = --timeout + slack
 _CODEX_SESSION_END_TIMEOUT = 2.5  # the Codex SessionEnd limit is 3 s
 _SUGGESTION = ("RAG lesson draft saved (id={ids}). Ask the owner whether to "
-               "confirm it; call confirm_lesson only with the explicit owner "
-               "consent.")
+               "confirm it and which access scope (kb/repo) to set; call "
+               "confirm_lesson only with the explicit owner consent.")
 
 
 # --- small helpers -----------------------------------------------------------------

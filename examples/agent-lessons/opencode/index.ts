@@ -37,7 +37,8 @@
  * agent loop); only lesson ids are handled, never event content. After a
  * draft is saved the plugin notifies the session (best-effort push) and
  * injects a one-time reminder into the next context build, asking the
- * owner whether to confirm the draft.
+ * owner whether to confirm the draft and which access scope (kb/repo) to
+ * set.
  */
 import { Plugin } from "@opencode/plugin"
 import { spawn } from "child_process"
@@ -190,7 +191,7 @@ export default Plugin.define({
           const result: any = ctx?.experimental?.push?.send?.({
             id: `rag-lesson-${ids[0]}`,
             sessionID: sid,
-            body: `Lesson draft saved (${ids.join(", ")}): ask the owner whether to confirm.`,
+            body: `Lesson draft saved (${ids.join(", ")}): ask the owner whether to confirm and which scope (kb/repo) to set.`,
           })
           if (result && typeof result.catch === "function") {
             result.catch(() => {})
@@ -201,8 +202,8 @@ export default Plugin.define({
       }
 
       // one-time context injection per saved draft (registered exactly once):
-      // remind the agent to ask the owner; confirm_lesson stays the owner's
-      // explicit decision
+      // remind the agent to ask the owner about confirmation and the access
+      // scope; confirm_lesson stays the owner's explicit decision
       const contextReg = ctx?.session?.hook?.("context", (event: any) => {
         try {
           const sid = cut(
@@ -221,9 +222,16 @@ export default Plugin.define({
             type: "text",
             text:
               `Pending RAG lesson draft(s) ${ids.join(", ")} from this session: ` +
-              "ask the owner whether to confirm it. Call confirm_lesson " +
+              "ask the owner whether to publish, revoke or keep it, and which " +
+              "access scope (kb/repo) to set (or none). Call confirm_lesson " +
               "(tamir-rag MCP tool) ONLY with the owner's explicit yes; on " +
-              "refusal or no answer leave the draft untouched.",
+              "refusal or no answer leave the draft untouched. The scope is " +
+              "fixed at save time (confirm_lesson takes only the id, " +
+              "update_lesson has no kb/repo): to publish WITH a scope, fetch " +
+              "the draft content (search_lessons, status=draft), re-save it " +
+              "with save_lesson passing the chosen kb/repo and no event_id; " +
+              "confirm the returned id and invalidate_lesson the old draft " +
+              "only when the re-save created a different record.",
           })
           pending.delete(sid) // one-time injection: forget after delivery
           persistPending()
