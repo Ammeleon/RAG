@@ -323,6 +323,8 @@ def test_enabled_stop_calls_the_bridge_once_and_prints_the_suggestion(
     out = capsys.readouterr().out
     assert "lsn-1" in out
     assert "confirm_lesson" in out
+    # claude-code gets its built-in question tool named (owner's matrix)
+    assert "AskUserQuestion" in out
 
 
 def test_env_flag_enables_without_the_cli_flag(monkeypatch):
@@ -385,6 +387,8 @@ def test_codex_suggestion_is_json_only(monkeypatch, capsys):
     status = json.loads(capsys.readouterr().out)
     assert "lsn-7" in status["systemMessage"]
     assert "confirm_lesson" in status["systemMessage"]
+    # codex gets its built-in question tool named (owner's matrix)
+    assert "request_user_input" in status["systemMessage"]
 
 
 def test_generic_prints_the_bridge_status_as_is(monkeypatch, capsys):

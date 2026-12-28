@@ -82,9 +82,19 @@ TRUTHY = ("1", "true", "yes", "on")
 _DEFAULT_TIMEOUT = 20.0
 _TIMEOUT_SLACK = 5.0             # subprocess budget = --timeout + slack
 _CODEX_SESSION_END_TIMEOUT = 2.5  # the Codex SessionEnd limit is 3 s
-_SUGGESTION = ("RAG lesson draft saved (id={ids}). Ask the owner whether to "
-               "confirm it and which access scope (kb/repo) to set; call "
-               "confirm_lesson only with the explicit owner consent.")
+_QUESTION_TOOLS = {
+    # The owner's compatibility matrix: each CLI's built-in interactive
+    # question mechanism. The agent must prefer the in-session question
+    # dialog over a plain chat message and never invent unsupported tools.
+    "claude-code": "AskUserQuestion",
+    "codex": "request_user_input",
+    "gemini": "ask_user",
+}
+_SUGGESTION = ("RAG lesson draft saved (id={ids}). Ask the owner now with "
+               "an interactive in-session question ({tool}): publish, "
+               "revoke or keep the draft, and which access scope (kb/repo) "
+               "to set (or none); call confirm_lesson only with the "
+               "explicit owner consent.")
 
 
 # --- small helpers -----------------------------------------------------------------
@@ -382,15 +392,19 @@ def _report(cli: str, result) -> int:
     ids = ", ".join(_cut(item, 100) for item in lesson_ids)
     if cli == "generic":
         print(raw_line)  # the bridge status as-is, one line
-    elif cli == "codex":
+        return 0
+    tool = _QUESTION_TOOLS.get(
+        cli, "your CLI's question tool, or a structured question in the "
+             "session chat")
+    suggestion = _SUGGESTION.format(ids=ids, tool=tool)
+    if cli == "codex":
         # Codex: plain text on the Stop stdout is invalid, JSON only
         # (systemMessage is the supported channel for this event)
-        print(json.dumps({"systemMessage": _SUGGESTION.format(ids=ids)},
-                         ensure_ascii=False))
+        print(json.dumps({"systemMessage": suggestion}, ensure_ascii=False))
     else:
         # claude-code / gemini: one plain-text line; extra output is ignored
         # (the Gemini CLI treats non-JSON stdout as a systemMessage)
-        print(_SUGGESTION.format(ids=ids))
+        print(suggestion)
     return 0
 
 

@@ -159,9 +159,8 @@ api-сервис монтирует том repos read-only, файл попад�
 `sdk/python/rag_lessons_bridge.py` (клиентские переменные — на стороне
 агента), готовые адаптеры — `examples/agent-lessons/`. Клиентские
 переменные `RAG_LESSONS_COLLECTOR_ENABLED` / `RAG_LESSONS_QUEUE` /
-`RAG_LESSONS_KB` / `RAG_LESSONS_REPO` / `RAG_LESSONS_POPUP` (нативное окно
-решения «публиковать / отозвать / оставить» после доставки черновика) — в
-`sdk/python/README.md` и `examples/agent-lessons/README.md`.
+`RAG_LESSONS_KB` / `RAG_LESSONS_REPO` — в `sdk/python/README.md` и
+`examples/agent-lessons/README.md`.
 
 ## Квоты и лимиты
 

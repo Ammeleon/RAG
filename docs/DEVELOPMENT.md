@@ -102,7 +102,7 @@ RAG/
 │                            #   (golden set приватный, в git не коммитится; см. eval/README.md)
 ├── sdk/
 │   ├── python/              # SDK без зависимостей (rag_client.py, rag_lessons_collector.py,
-│   │                        #   rag_mcp_client.py, rag_lessons_bridge.py, rag_lessons_popup.py; stdlib only)
+│   │                        #   rag_mcp_client.py, rag_lessons_bridge.py; stdlib only)
 │   └── typescript/          # SDK на fetch (rag-client.ts, Node 18+)
 ├── examples/                # примеры: plugins (src-layout-пакеты с entry points
 │                            #   группы rag.plugins: echo-source, wiki-processor;
