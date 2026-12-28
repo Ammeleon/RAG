@@ -154,6 +154,21 @@ def test_huge_bash_error_is_cut_below_the_schema_limit():
     assert events[0]["error"].startswith("Bash: xxx")
 
 
+def test_long_task_id_keeps_the_kind_suffix():
+    # an over-long task_id must not swallow the suffix: otherwise two event
+    # kinds of one task collapse into the same id and the collector drops one
+    long_id = "t" * 250
+    end = hook._mk_event("claude", "task_end", long_id, "stop-42")
+    attempt = hook._mk_event("claude", "attempt", long_id,
+                             "attempt-42-abcd1234")
+    assert len(end["event_id"]) <= 200
+    assert len(attempt["event_id"]) <= 200
+    assert end["event_id"] != attempt["event_id"]
+    assert end["event_id"].endswith("-stop-42")
+    assert attempt["event_id"].endswith("-attempt-42-abcd1234")
+    assert end["task_id"] == long_id[:200]
+
+
 # ---------------- 2) codex mapping ----------------------------------------------------------
 
 def test_codex_stop_uses_the_turn_id_in_the_event_id():
