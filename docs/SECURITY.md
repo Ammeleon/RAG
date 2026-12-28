@@ -163,8 +163,10 @@
   `lesson_search` / `lesson_update` / `lesson_confirm` / `lesson_invalidate` /
   `lesson_contradictions` / `lesson_reuse`
   (с `principal` и `request_id`; содержимое уроков и тексты запросов —
-  только обрезанное превью, как у поиска; `lesson_reuse` несёт замаскированное
-  имя агента и превью заметки после скрабки, `lesson_contradictions` —
+  только обрезанное превью, как у поиска; `lesson_reuse` несёт имя агента
+  и превью заметки — оба после скрабки (паттерн-маскировка секретных
+  форматов плюс маскировка известных значений — в исходном виде ни то, ни
+  другое в журнал не попадает), `lesson_contradictions` —
   только счётчики);
   отдельно — ошибки (`error`), предупреждения (`acl_warning`), события прав
   (`acl_file_permissions`, `acl_reload_error`);

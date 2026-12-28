@@ -124,17 +124,28 @@ def _mk_event(cli: str, kind: str, task_id: str, event_id_suffix: str, **fields)
 
     The event_id is ``<cli>-<task_id>-<suffix>``; a task_id that already
     starts with the CLI prefix (the deterministic gemini key) becomes the
-    prefix directly, so it never doubles.
+    prefix directly, so it never doubles. When the assembled id would exceed
+    the schema limit, the prefix is cut so the kind suffix always survives:
+    two event kinds of one task must never collapse into the same id (the
+    collector would silently drop the second).
     """
     cleaned = {}
     for name, value in fields.items():
         cleaned[name] = value[:_MAX_FIELD] if isinstance(value, str) else value
     task_id = _cut(task_id, _MAX_ID)
     if task_id.startswith(cli + "-"):
-        event_id = f"{task_id}-{event_id_suffix}"
+        prefix = task_id
     else:
-        event_id = f"{cli}-{task_id}-{event_id_suffix}"
-    event = {"event_id": event_id[:_MAX_ID], "kind": kind, "task_id": task_id}
+        prefix = f"{cli}-{task_id}"
+    event_id = f"{prefix}-{event_id_suffix}"
+    if len(event_id) > _MAX_ID:
+        # a very long task_id (or turn id) must not swallow the suffix
+        if len(event_id_suffix) < _MAX_ID - 1:
+            event_id = (f"{prefix[:_MAX_ID - len(event_id_suffix) - 1]}-"
+                        f"{event_id_suffix}")
+        else:
+            event_id = _sha1(event_id_suffix, _MAX_ID)
+    event = {"event_id": event_id, "kind": kind, "task_id": task_id}
     event.update(cleaned)
     return event
 
@@ -409,7 +420,10 @@ def _report(cli: str, result) -> int:
 
 
 def _run(args) -> int:
-    # 1) the hook payload arrives on stdin; a broken payload is never fatal
+    # 1) the hook payload arrives on stdin; a broken payload is never fatal.
+    # The read blocks until EOF -- a CLI that keeps an empty pipe open would
+    # hold the hook until its own timeout kills it (the agent's outcome is
+    # unaffected; nothing is queued, so nothing is lost).
     raw = ""
     try:
         stdin = sys.stdin

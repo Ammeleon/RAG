@@ -49,6 +49,7 @@ const MAX_ATTEMPTS_PER_SESSION = 20
 const MAX_EXCERPT = 600
 const MAX_FIELD = 1800
 const DEFAULT_TIMEOUT_MS = 25000
+const MAX_TRACKED_SESSIONS = 256
 
 // Minimal typing on purpose: the host event schema may drift between CLI
 // versions, so every field below is read defensively (`any` + optional
@@ -74,6 +75,19 @@ function cut(value: unknown, limit: number): string {
     return text.slice(0, limit)
   } catch {
     return ""
+  }
+}
+
+// Bounded per-session bookkeeping: a long-running host sees thousands of
+// sessions over its lifetime, so every per-session map is capped and the
+// oldest entry is evicted past the cap. Evicting a session only loses its
+// fallback event-id counter -- the bus event id (unique per emission) is
+// preferred whenever the schema provides one.
+function evictOldest<T>(map: Map<string, T>): void {
+  while (map.size > MAX_TRACKED_SESSIONS) {
+    const oldest = map.keys().next()
+    if (oldest.done) return
+    map.delete(oldest.value)
   }
 }
 
@@ -171,6 +185,7 @@ export default Plugin.define({
               pending.set(String(sid), ids.map((id) => cut(id, 100)))
             }
           }
+          evictOldest(pending)
         }
       } catch {
         // a missing/corrupt store only loses old reminders
@@ -184,6 +199,7 @@ export default Plugin.define({
           if (!merged.includes(id)) merged.push(id)
         }
         pending.set(sid, merged)
+        evictOldest(pending)
         persistPending()
         // proactive notification: best effort (no channel / unknown session
         // is a no-op); the context hook below is the reliable reminder
@@ -312,6 +328,7 @@ export default Plugin.define({
       const drainAttempts = (sid: string) => {
         const buffered = attempts.get(sid) ?? []
         attempts.set(sid, [])
+        evictOldest(attempts)
         return buffered
       }
 
@@ -344,6 +361,7 @@ export default Plugin.define({
         // preferred whenever the schema provides it.
         const count = completed.get(sid) ?? 0
         completed.set(sid, count + 1)
+        evictOldest(completed)
         const runTag = cut(event?.id ?? "", 64) || `run-${count}`
         const idBase = cut(`opencode-${sid}-${runTag}`, 180)
         // the buffered tool errors ride into this execution-end call
@@ -445,6 +463,7 @@ export default Plugin.define({
           )
           const seq = (attemptSeq.get(sid) ?? 0) + 1
           attemptSeq.set(sid, seq)
+          evictOldest(attemptSeq)
           // prefer the bus event id (unique per emission); the per-session
           // counter is the fallback when the schema provides no id
           const attemptTag = cut(event?.id ?? "", 64) || `${sid}-attempt-${seq}`
@@ -460,6 +479,7 @@ export default Plugin.define({
             ),
           })
           attempts.set(sid, queue)
+          evictOldest(attempts)
         } catch {
           // a tool hook never breaks the agent
         }

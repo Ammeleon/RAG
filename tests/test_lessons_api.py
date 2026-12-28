@@ -890,6 +890,22 @@ def test_status_has_the_lessons_section(app_env, monkeypatch):
     }
 
 
+def test_status_lessons_section_is_scoped_to_the_principal(app_env, monkeypatch,
+                                                            tmp_path):
+    client = _client(app_env)
+    _confirmed(client, title="Team a lesson", context="a content",
+               solution="a solution", kb="team-a")
+    _confirmed(client, title="Team b lesson", context="b content",
+               solution="b solution", kb="team-b")
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    _stub_status(monkeypatch)
+    body = client.post("/status", headers=_headers(TEAM_A_KEY)).json()
+    assert body["lessons"]["records"] == 1  # team-b's record stays invisible
+    assert body["lessons"]["by_status"]["confirmed"] == 1
+
+
 def test_status_omits_the_section_on_a_broken_file(app_env, monkeypatch):
     _stub_status(monkeypatch)
     app_env.lessons_file.write_text("{ broken", encoding="utf-8")
@@ -1240,6 +1256,22 @@ def test_feedback_note_is_scrubbed_in_the_journal(app_env):
     assert r.status_code == 200
     dumped = json.dumps(_journal(app_env))
     assert "ghp_a1b2" not in dumped  # the note preview is scrubbed
+
+
+def test_feedback_agent_is_scrubbed_in_the_journal(app_env):
+    client = _client(app_env)
+    rid = _save(client, title="Scrub agent", context="scrub ctx",
+                solution="scrub solution")["id"]
+    r = client.post("/lessons/feedback", json={
+        "lesson_id": rid, "outcome": "helpful",
+        "agent": f"ci-runner {SECRET_TOKEN}"},
+        headers=HEADERS)
+    assert r.status_code == 200
+    dumped = json.dumps(_journal(app_env))
+    assert "ghp_a1b2" not in dumped  # the agent label is pattern-scrubbed
+    reuse = next(e for e in _journal(app_env)
+                 if e.get("type") == "lesson_reuse")
+    assert "[REDACTED]" in reuse["agent"]
 
 
 def test_feedback_validation_and_rights(app_env, monkeypatch, tmp_path):

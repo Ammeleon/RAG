@@ -208,6 +208,11 @@ def _collect_events(args):
     / ``--event-file`` was given and stdin is not a TTY. Returns
     ``(events, reasons)``; reasons are short safe strings (never event
     content). ``--task-id`` is substituted into events that carry none.
+
+    The stdin read blocks until EOF: a caller that keeps an empty pipe open
+    would hold the bridge until the invocation's own timeout -- events
+    already in the persistent queue survive an interrupted run and ride
+    along with the next call.
     """
     events = []
     reasons = []

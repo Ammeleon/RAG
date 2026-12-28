@@ -4,16 +4,20 @@ Covers the agent-side event collector of the Python SDK: the schema v1
 allowlist (unknown/missing/invalid fields, duplicates, no-useful-data, the
 size cap), the deterministic scrubbing (secret formats and e-mails out,
 placeholders kept), the bounded persistent queue (restart survival, corrupt
-file reset, TTL expiry, overflow), the delivery rules (one lesson per task,
-chronological assembly, the honest no-fix solution, late-event revisions,
-backoff/exhaustion and retry_exhausted), the never-raise guarantee, the
-recall/report helpers and the RagClient.report_lesson_feedback body. The
+file reset, TTL expiry -- on load AND at flush time, overflow), the delivery
+rules (one lesson per task, chronological assembly, the honest no-fix
+solution, late-event revisions, backoff/exhaustion and retry_exhausted), the
+never-raise guarantee, the lock-free delivery (a blocked save_lesson never
+blocks stats/record of other threads), the recall/report helpers (including
+the report scrubbing) and the RagClient.report_lesson_feedback body. The
 network is never touched: the collector talks to fake clients, the SDK test
 stubs the transport.
 """
 import hashlib
 import importlib.util
 import json
+import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -370,6 +374,28 @@ def test_old_events_expire_on_load(tmp_path):
     assert stats["expired"] == 1
 
 
+def test_flush_expires_old_events_without_a_restart(monkeypatch):
+    # the TTL sweep also runs at claim time (inside flush): an event that
+    # went stale while the process keeps running is dropped without a reload
+    client = FakeClient()
+    c = LessonCollector(client, enabled=True, event_ttl_seconds=60)
+    assert c.record(_event(error="boom")) == (True, "accepted")
+    assert c.stats()["pending"] == 1
+    assert client.save_calls == []  # no task_end: nothing deliverable yet
+    # advance the collector's own clock past the TTL
+    future = datetime.now(timezone.utc) + timedelta(seconds=120)
+    monkeypatch.setattr(collector, "_now", lambda: future)
+    result = c.flush(force=True)
+    # the expired event was dropped BEFORE any group was claimed
+    assert result == {"delivered": 0, "errors": 0, "pending": 0,
+                      "exhausted": 0}
+    assert client.save_calls == []  # the expired group was never delivered
+    stats = c.stats()
+    assert stats["expired"] == 1
+    assert stats["pending"] == 0
+    assert stats["delivery_errors"] == 0
+
+
 # ---------------- 6) the overflow -----------------------------------------------------
 
 def test_overflow_drops_the_oldest(tmp_path):
@@ -644,6 +670,29 @@ def test_report_without_the_method_degrades():
     assert c.stats()["feedback_reported"] == 0
 
 
+def test_report_scrubs_note_and_agent():
+    # note/agent are scrubbed before they are sent, like every string
+    client = FakeClient()
+    c = LessonCollector(client)
+    resp = c.report("les-1", "helpful",
+                    note=f"reapplied with {_FAKE_TOKEN} and {_FAKE_EMAIL}",
+                    agent=f"agent-of-{_FAKE_EMAIL}")
+    assert resp["ok"] is True
+    _lesson_id, outcome, note_sent, agent_sent = client.feedback_calls[-1]
+    assert outcome == "helpful"
+    assert _SECRET_TAIL not in note_sent
+    assert "ops@example.com" not in note_sent
+    assert "[REDACTED]" in note_sent
+    assert "ops@example.com" not in agent_sent
+    assert "[REDACTED]" in agent_sent
+    assert c.stats()["feedback_reported"] == 1
+    # clean values ride through unchanged (no over-scrubbing)
+    c.report("les-2", "neutral", note="worked as documented",
+             agent="agent-x")
+    assert client.feedback_calls[-1] == ("les-2", "neutral",
+                                         "worked as documented", "agent-x")
+
+
 # ---------------- 15) the RagClient.report_lesson_feedback body -------------------------------
 
 def _sdk_client(monkeypatch):
@@ -670,3 +719,71 @@ def test_sdk_report_lesson_feedback_body(monkeypatch):
     assert calls[-1] == ("POST", "/lessons/feedback", {
         "lesson_id": "les-1", "outcome": "not_helpful",
         "note": "did not help", "agent": "agent-x"})
+
+
+# ---------------- 16) concurrent delivery never blocks the collector -------------
+
+def test_delivery_does_not_hold_the_lock():
+    # save_lesson runs OUTSIDE the collector lock: while a delivery is in
+    # flight, stats() and record() from another thread must complete
+    # (event-flag based, no sleep races)
+    entered = threading.Event()
+    release = threading.Event()
+    client = FakeClient()
+    original_save = client.save_lesson
+
+    def slow_save(**kwargs):
+        entered.set()
+        release.wait(timeout=10)
+        return original_save(**kwargs)
+
+    client.save_lesson = slow_save
+    c = LessonCollector(client, enabled=True)
+    assert c.record(_event(error="boom")) == (True, "accepted")
+
+    flushed = {}
+
+    def deliver():
+        flushed["result"] = c.flush(force=True)
+
+    worker = threading.Thread(target=deliver, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(timeout=10), "the delivery never started"
+        # stats() and record() must complete WHILE save_lesson is blocked
+        done = threading.Event()
+        observed = {}
+
+        def concurrent_calls():
+            try:
+                observed["stats"] = c.stats()
+                observed["record"] = c.record(
+                    _event(event_id="ev-during", error="late one"))
+            except Exception as exc:  # pragma: no cover - defensive
+                observed["error"] = exc
+            finally:
+                done.set()
+
+        reader = threading.Thread(target=concurrent_calls, daemon=True)
+        reader.start()
+        assert done.wait(timeout=10), \
+            "stats()/record() blocked while save_lesson was in flight"
+        assert "error" not in observed
+        assert observed["record"] == (True, "accepted")
+        # the claimed event stays in the queue until the delivery commits
+        assert observed["stats"]["pending"] == 1
+        # unblock the delivery and wait for the commit
+        release.set()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert flushed["result"]["delivered"] == 1
+        # the event recorded during delivery survived (not lost)
+        assert flushed["result"]["pending"] == 1
+        stats = c.stats()
+        assert stats["delivered"] == 1
+        assert stats["delivery_errors"] == 0
+        assert stats["pending"] == 1
+        assert len(client.save_calls) == 1
+    finally:
+        release.set()  # never leave the worker blocked on an assertion fail
+        worker.join(timeout=10)

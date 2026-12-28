@@ -958,8 +958,11 @@ def _feedback(req, principal) -> dict:
 def feedback(req, channel: str = "api", principal=None) -> dict:
     """The journal wrapper of :func:`_feedback` (one ``lesson_reuse`` event).
 
-    The note reaches the journal only as a scrubbed, truncated preview (the
-    ``events.preview`` convention); the record itself is never changed.
+    The note and the agent label reach the journal only as scrubbed,
+    truncated previews: pattern-based secret scrubbing (``events.preview``)
+    plus the known-value redaction (``deps.redact``) for the label -- a
+    secret-like value never reaches the journal in either field. The record
+    itself is never changed.
     """
     request_id = uuid.uuid4().hex[:12]
     started = time.monotonic()
@@ -982,7 +985,7 @@ def feedback(req, channel: str = "api", principal=None) -> dict:
              duration_ms=round((time.monotonic() - started) * 1000, 1),
              lesson_id=result.get("id"), outcome=result.get("outcome"),
              found=result.get("found", True),
-             agent=deps.redact(_clean(req.agent) or "")[:300],
+             agent=events.preview(deps.redact(_clean(req.agent) or ""), 300),
              note_preview=events.preview(req.note or ""))
     result["request_id"] = request_id
     return result

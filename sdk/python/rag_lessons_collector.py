@@ -75,8 +75,12 @@ with a different deterministic ``event_id``.
 
 Guarantees: no public method ever raises -- any internal error becomes a
 counter (``skipped``) plus ``last_error`` in ``stats()``, so a broken collector
-can never change the outcome of the agent's task. The queue is bounded
-(``max_events``) and TTL-bounded (``event_ttl_seconds``); delivery failures
+can never change the outcome of the agent's task. Delivery runs OUTSIDE the
+collector lock (claim the task group, call ``save_lesson``, commit the result
+with a re-check), so a slow or unreachable API never blocks ``record`` /
+``stats`` / ``close`` of other threads. The queue is bounded
+(``max_events``) and TTL-bounded (``event_ttl_seconds``; the TTL is swept at
+claim time as well, not only on load); delivery failures
 back off exponentially and become observable (``exhausted`` in ``stats()``)
 and safely repeatable (``retry_exhausted()``); with ``queue_path`` the queue
 survives a client restart.
@@ -319,6 +323,9 @@ class LessonCollector:
         self._delivered = {}
         self._attempts = {}
         self._next_retry = {}
+        # task_ids whose delivery is in flight (claim -> send -> commit);
+        # runtime-only state, never persisted (a restart starts clean)
+        self._in_flight = {}
         self._counters = {name: 0 for name in (
             "delivered", "delivery_errors", "retries_exhausted", "accepted",
             "skipped", "duplicates", "expired", "overflow_dropped",
@@ -513,7 +520,10 @@ class LessonCollector:
             return False, "collector disabled"
         try:
             with self._lock:
-                return self._record_locked(event)
+                result = self._record_locked(event)
+            if result[0]:
+                self.flush()  # auto-flush: not forced, respects the backoff
+            return result
         except Exception as e:
             self._counters["skipped"] += 1
             self._last_error = f"internal error: {e}"
@@ -532,7 +542,6 @@ class LessonCollector:
         self._counters["accepted"] += 1
         self._enforce_limit()
         self._persist()
-        self.flush()  # auto-flush: not forced, respects the backoff
         return True, "accepted"
 
     def flush(self, *, force=False):
@@ -543,86 +552,147 @@ class LessonCollector:
         Never raises; a failing delivery increments ``delivery_errors`` and
         backs off exponentially, and after ``max_attempts`` the task's events
         move to ``exhausted`` (observable via ``stats()``).
+
+        Delivery runs OUTSIDE the collector lock: the lock is held only while
+        the queue state is claimed (including a TTL sweep) and while each
+        result is committed with a re-check, so a slow ``save_lesson`` never
+        blocks ``record``/``stats``/``close`` of other threads.
         """
+        claims = []
+        delivered = 0
+        errors = 0
         try:
+            claims = self._claim(force)
+            for claim in claims:
+                error = self._send(claim)  # no lock held during the call
+                if self._commit(claim, error):
+                    delivered += 1
+                else:
+                    errors += 1
             with self._lock:
-                return self._flush_locked(force)
+                return {"delivered": delivered, "errors": errors,
+                        "pending": len(self._events),
+                        "exhausted": len(self._exhausted)}
         except Exception as e:
+            self._release_claims(claims)
             self._counters["skipped"] += 1
             self._last_error = f"internal error: {e}"
-            return {"delivered": 0, "errors": 0,
-                    "pending": len(self._events),
-                    "exhausted": len(self._exhausted)}
+            with self._lock:
+                return {"delivered": delivered, "errors": errors,
+                        "pending": len(self._events),
+                        "exhausted": len(self._exhausted)}
 
-    def _flush_locked(self, force):
-        if not self._enabled:
-            return {"delivered": 0, "errors": 0,
-                    "pending": len(self._events),
-                    "exhausted": len(self._exhausted)}
-        result = {"delivered": 0, "errors": 0,
-                  "pending": len(self._events),
-                  "exhausted": len(self._exhausted)}
-        now = _now()
-        by_task = {}
-        for event_id, event in self._events.items():
-            by_task.setdefault(str(event.get("task_id", "")), []).append(
-                (event_id, event))
-        # oldest first by the earliest _queued_at of the group (deterministic)
-        task_ids = sorted(
-            by_task,
-            key=lambda task_id: (
-                min(str(event.get("_queued_at", "")) for _eid, event in by_task[task_id]),
-                task_id))
-        changed = False
-        for task_id in task_ids:
-            events = by_task[task_id]
-            has_end = any(event.get("kind") == "task_end"
-                          for _eid, event in events)
-            if not has_end and not force:
-                continue
-            retry_at = _parse_ts(self._next_retry.get(task_id))
-            if retry_at is not None and retry_at > now and not force:
-                continue  # inside the backoff window
-            revision = int(self._delivered.get(task_id, {}).get("revisions", 0))
-            payload = self._build_payload(task_id, events, revision)
-            error = ""
+    def _claim(self, force):
+        """Under the lock: expire stale events and mark deliverable task
+        groups as in flight (a concurrent flush never delivers a claimed
+        group twice). The events STAY in the queue until the commit, so a
+        crash mid-delivery loses nothing and record() additions survive.
+        Returns the list of claims (possibly empty)."""
+        with self._lock:
+            if not self._enabled:
+                return []
+            expired_before = self._counters["expired"]
+            self._expire()  # the TTL applies at runtime, not only on load
+            if self._counters["expired"] != expired_before:
+                self._persist()  # keep the queue file consistent
+            now = _now()
+            by_task = {}
+            for event_id, event in self._events.items():
+                by_task.setdefault(str(event.get("task_id", "")), []).append(
+                    (event_id, event))
+            # oldest first by the earliest _queued_at of the group (deterministic)
+            task_ids = sorted(
+                by_task,
+                key=lambda task_id: (
+                    min(str(event.get("_queued_at", ""))
+                        for _eid, event in by_task[task_id]),
+                    task_id))
+            claims = []
+            for task_id in task_ids:
+                if task_id in self._in_flight:
+                    continue  # another flush is delivering this group now
+                events = by_task[task_id]
+                has_end = any(event.get("kind") == "task_end"
+                              for _eid, event in events)
+                if not has_end and not force:
+                    continue
+                retry_at = _parse_ts(self._next_retry.get(task_id))
+                if retry_at is not None and retry_at > now and not force:
+                    continue  # inside the backoff window
+                revision = int(self._delivered.get(task_id, {})
+                               .get("revisions", 0))
+                payload = self._build_payload(task_id, events, revision)
+                claim = {"task_id": task_id, "events": events,
+                         "payload": payload, "revision": revision}
+                self._in_flight[task_id] = claim
+                claims.append(claim)
+            return claims
+
+    def _send(self, claim):
+        """One save_lesson call OUTSIDE the lock; returns an error string
+        ("" on success). Never raises."""
+        try:
+            response = self._client.save_lesson(**claim["payload"])
+            if isinstance(response, dict) and response.get("ok") is False:
+                return f"save_lesson returned ok=False: {response!r}"
+            return ""
+        except Exception as e:
+            return f"save_lesson failed: {e}"
+
+    def _commit(self, claim, error):
+        """Under the lock: re-check the queue state, record the delivery
+        result and release the in-flight claim. Returns True on success.
+
+        The re-check matters because record()/overflow/TTL may have changed
+        the queue while the delivery was in flight: claimed events that are
+        already gone are not resurrected, and events added during delivery
+        stay queued for a later revision.
+        """
+        task_id = claim["task_id"]
+        events = claim["events"]
+        with self._lock:
             try:
-                response = self._client.save_lesson(**payload)
-                if isinstance(response, dict) and response.get("ok") is False:
-                    error = f"save_lesson returned ok=False: {response!r}"
-            except Exception as e:
-                error = f"save_lesson failed: {e}"
-            if not error:
-                for event_id, _event in events:
-                    self._events.pop(event_id, None)
-                self._delivered[task_id] = {"event_id": payload["event_id"],
-                                            "ts": _now_iso(),
-                                            "revisions": revision + 1}
-                self._attempts.pop(task_id, None)
-                self._next_retry.pop(task_id, None)
-                self._counters["delivered"] += 1
-                result["delivered"] += 1
-            else:
+                if not error:
+                    for event_id, _event in events:
+                        self._events.pop(event_id, None)
+                    self._delivered[task_id] = {
+                        "event_id": claim["payload"]["event_id"],
+                        "ts": _now_iso(),
+                        "revisions": claim["revision"] + 1}
+                    self._attempts.pop(task_id, None)
+                    self._next_retry.pop(task_id, None)
+                    self._counters["delivered"] += 1
+                    self._enforce_limit()
+                    self._persist()
+                    return True
                 attempts = int(self._attempts.get(task_id, 0)) + 1
                 self._attempts[task_id] = attempts
                 delay = min(self._retry_base * (2 ** (attempts - 1)),
                             self._retry_max)
-                self._next_retry[task_id] = (now + timedelta(seconds=delay)).isoformat()
+                self._next_retry[task_id] = \
+                    (_now() + timedelta(seconds=delay)).isoformat()
                 self._counters["delivery_errors"] += 1
-                result["errors"] += 1
                 self._last_error = f"task {task_id}: {error}"
                 if attempts >= self._max_attempts:
                     for event_id, event in events:
-                        self._exhausted[event_id] = event
-                        self._events.pop(event_id, None)
+                        if event_id in self._events:
+                            self._exhausted[event_id] = event
+                            self._events.pop(event_id, None)
                     self._counters["retries_exhausted"] += 1
-            changed = True
-        if changed:
-            self._enforce_limit()
-            self._persist()
-        result["pending"] = len(self._events)
-        result["exhausted"] = len(self._exhausted)
-        return result
+                self._enforce_limit()
+                self._persist()
+                return False
+            finally:
+                self._in_flight.pop(task_id, None)
+
+    def _release_claims(self, claims):
+        """Drop the in-flight marks of claims that were never committed
+        (the internal-error path of flush); never raises."""
+        with self._lock:
+            for claim in claims:
+                task_id = claim["task_id"]
+                if self._in_flight.get(task_id) is claim:
+                    del self._in_flight[task_id]
 
     def recall(self, query, *, top_k=None, max_tokens=None):
         """Explicit search over the lessons; works regardless of ``enabled``.
@@ -652,7 +722,9 @@ class LessonCollector:
 
         Calls ``client.report_lesson_feedback`` when the client has it; a
         missing method or a client error returns ``{"ok": False, "error":
-        "..."}``. Never raises.
+        "..."}``. The note and the agent label are scrubbed before they are
+        sent, like every other string the collector passes to the server.
+        Never raises.
         """
         try:
             method = getattr(self._client, "report_lesson_feedback", None)
@@ -661,9 +733,11 @@ class LessonCollector:
                         "error": "client has no report_lesson_feedback method"}
             kwargs = {}
             if note is not None:
-                kwargs["note"] = note
+                kwargs["note"] = (scrub_text(note)
+                                  if isinstance(note, str) else note)
             if agent is not None:
-                kwargs["agent"] = agent
+                kwargs["agent"] = (scrub_text(agent)
+                                   if isinstance(agent, str) else agent)
             response = method(lesson_id, outcome, **kwargs)
             self._counters["feedback_reported"] += 1
             return response
@@ -724,8 +798,8 @@ class LessonCollector:
     def close(self):
         """Flush what is deliverable and persist the queue. Never raises."""
         try:
+            self.flush()  # outside the lock: a slow delivery cannot block
             with self._lock:
-                self.flush()
                 self._persist()
         except Exception as e:
             self._counters["skipped"] += 1
