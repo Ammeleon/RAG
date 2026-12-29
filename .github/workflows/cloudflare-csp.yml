@@ -1,0 +1,58 @@
+name: Cloudflare CSP
+on:
+  # Pin a reviewed website commit after it has reached production.
+  push:
+    branches: [main]
+    paths: ['.github/cloudflare/csp-version']
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Check the zone or publish the verified CSP on ragengine.dev
+        options: [check, apply]
+        default: check
+        required: true
+
+permissions:
+  contents: read
+concurrency: cloudflare-csp
+jobs:
+  configure:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify production against the reviewed website policy
+        run: |
+          version=$(cat .github/cloudflare/csp-version)
+          [[ "$version" =~ ^[0-9a-f]{40}$ ]]
+          curl --fail --silent --show-error --retry 3 "https://raw.githubusercontent.com/Ascaronus/RAG-Website/$version/scripts/csp.txt" -o "$RUNNER_TEMP/csp.txt"
+          curl --fail --silent --show-error --retry 3 https://ragengine.dev/ -o "$RUNNER_TEMP/home.html"
+          grep -Fq "<meta http-equiv=\"Content-Security-Policy\" content=\"$(cat "$RUNNER_TEMP/csp.txt")\">" "$RUNNER_TEMP/home.html"
+      - name: Check or update only the dedicated CSP rule
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ZONE: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          MODE: ${{ github.event_name == 'push' && 'apply' || inputs.mode }}
+        run: |
+          python3 -I scripts/cloudflare-csp.py check
+          if [[ "$MODE" == apply ]]; then
+            python3 -I scripts/cloudflare-csp.py apply
+          fi
+      - name: Verify live CSP on both landing pages and documentation
+        if: github.event_name == 'push' || inputs.mode == 'apply'
+        shell: bash
+        run: |
+          expected="$(cat "$RUNNER_TEMP/csp.txt"); frame-ancestors 'self'"
+          for route in / /ru/ /ar/ /zh-CN/ /API.html /en/API.html; do
+            for attempt in {1..10}; do
+              if curl -fsS --max-time 10 -D - -o /dev/null "https://ragengine.dev$route" | tr -d '\r' | grep -i '^content-security-policy:' | cut -d' ' -f2- | grep -Fx "$expected"; then
+                break
+              fi
+              if [ "$attempt" = 10 ]; then exit 1; fi
+              sleep 5
+            done
+          done
